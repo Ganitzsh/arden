@@ -24,11 +24,11 @@ go up.
 
 ## Reporting a problem
 
-1. Check [docs/troubleshooting.md](docs/troubleshooting.md), then try the latest release.
+1. Check [docs/troubleshooting.md](docs/troubleshooting.md), then build the latest `main` and try again.
 2. Search the open and closed issues. If yours is open, add your logs and
    hardware there instead of opening another.
 3. Otherwise, open one issue per problem, with both logs (see the top of the
-   [README](README.md)), your GPU, Windows version and release.
+   [README](README.md)), your GPU, Windows version and the commit you built.
 
 Ask questions in [Discussions](https://github.com/Ganitzsh/arden/discussions).
 

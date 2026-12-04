@@ -3,14 +3,14 @@ body:
   - type: markdown
     attributes:
       value: |
-        Feedback on a release or test build. One post per PC is enough; edit it if you test more.
+        Feedback on a build of a given commit. One post per PC is enough; edit it if you test more.
         Describe problems in words and attach the log. Add a screenshot only when the fault is visual and hard to describe, cropped to the fault. Please don't attach gameplay or cutscene videos.
   - type: input
     id: build
     attributes:
       label: Build
-      description: The BUILD line on the stats panel, or the release tag.
-      placeholder: v2026.12.01.01-test
+      description: The commit you built (git rev-parse --short HEAD), or the BUILD line on the stats panel.
+      placeholder: 1a2b3c4
     validations:
       required: true
   - type: input
@@ -30,7 +30,7 @@ body:
   - type: dropdown
     id: verdict
     attributes:
-      label: Compared with the previous release
+      label: Compared with the build before it
       options:
         - Better
         - Same

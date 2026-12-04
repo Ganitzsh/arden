@@ -46,7 +46,10 @@ for its mouse camera, menus and map, and settings that only make sense for it. N
 this repository: it is in the title's **title pack**, one TOML file per title build, kept outside
 the repository in `%LOCALAPPDATA%\arden\packs\` and read by the game-neutral `arden-pack` crate
 (`ARDEN_PACK=<file>`, or `0` for none), with an optional plugin DLL beside it for what a table cannot
-say. With no pack, a title runs with the layer's defaults.
+say. [docs/title-packs.md](docs/title-packs.md) describes the format.
+
+Title packs are made and shared by their authors, outside this repository; none comes with it. With
+no pack, a title runs on the layer's defaults alone, and it may not run well, or at all.
 
 ## What a PC needs
 
@@ -69,15 +72,16 @@ say. With no pack, a title runs with the layer's defaults.
 | Other cards (no DLSS), Radeon included | **None** for now | FSR 3 frame generation here needs DLSS upscaling on ([docs/dlss.md](docs/dlss.md)) |
 
 NVIDIA's files (Streamline, DLSS) and AMD's (FidelityFX) are theirs, under their licences, and are
-not part of this repository or its releases: Arden asks once, at the first start, whether to download
+not part of this repository or of what it builds: Arden asks once, at the first start, whether to download
 them from their makers' own GitHub releases, and checks each against the copy it was tested with
 (AMD's are also loaded only with AMD's valid signature). [docs/dlss.md](docs/dlss.md) has the details.
 
 ## Running a title
 
-**From a release:** put `arden.exe` in the folder of your own dump, beside the title's executable,
-and double-click it (it is not signed: Windows asks once, "More info", then "Run anyway"). Started
-with nothing after its name, it plays the title beside it. From a command line:
+Arden is published as source only: there is no release to download. Build it first (see
+[Building it](#building-it)), then put the `arden.exe` you built (`target\release\arden.exe`) in the
+folder of your own dump, beside the title's executable, and double-click it. Started with nothing
+after its name, it plays the title beside it. From a command line:
 
 ```powershell
 .\arden.exe play 'D:\Games\MyDump\<title>.exe'           # the built-in launcher, with the F1 menu
@@ -113,7 +117,8 @@ Attach **both logs** of the run that went wrong; without them we can only guess.
 2. **The crash log**: `crashes.log` under `%LOCALAPPDATA%\arden\data\<title id>\`, and the newest
    `*.crash.log` in its `temp\` folder, if that run made one.
 
-Say which title and build, which card, which Windows (10 or 11) and which release. Many errors
+Say which title and build, which card, which Windows (10 or 11) and which commit of Arden you built
+(`git rev-parse --short HEAD`). Many errors
 already have an answer in [docs/troubleshooting.md](docs/troubleshooting.md).
 
 ## Building it

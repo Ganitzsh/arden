@@ -32,9 +32,9 @@ body:
   - type: input
     id: release
     attributes:
-      label: Arden release or commit
-      description: F3 shows it on the panel (BUILD ...).
-      placeholder: v2026.11.28.03
+      label: Arden commit
+      description: The commit you built (git rev-parse --short HEAD); F3 shows it on the panel (BUILD ...).
+      placeholder: 1a2b3c4
     validations:
       required: true
   - type: textarea

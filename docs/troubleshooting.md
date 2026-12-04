@@ -1,10 +1,9 @@
 # Troubleshooting
 
 The questions asked most often in the issues, with the answers given there.
-Before opening a new issue, update to the
-[latest release](https://github.com/Ganitzsh/arden/releases/latest)
-and look for your error below. Many crashes reported on older releases are
-already fixed.
+Before opening a new issue, build the latest `main` (see the
+[README](../README.md)) and look for your error below. Many crashes reported
+on older builds are already fixed.
 
 ## Before you report a problem
 
@@ -22,7 +21,7 @@ there.
 
 Also say:
 
-- which release you used (or which commit, if you built it yourself);
+- which commit of Arden you built (`git rev-parse --short HEAD`);
 - your GPU, driver version, RAM, and Windows version (10 or 11, and its build);
 - when it happens: right at the start, at the menu, while loading, or in play
   (and where).
@@ -41,9 +40,8 @@ Often seen with `D3D12SerializeVersionedRootSignature` in the log. Windows
 refused to start Direct3D 12 because `arden.exe` asked for a version of
 Microsoft's Direct3D 12 runtime that was not there.
 
-- **Update to v2026.11.27.6 or later.** Earlier releases always asked for
-  version 1.614 (the fixes in .4 and .5 did not take effect). From .6 on, the
-  exe asks for the version that is actually there: that of the `D3D12` folder
+- **Build the latest `main`.** Older builds always asked for version 1.614.
+  Now the exe asks for the version that is actually there: that of the `D3D12` folder
   beside it, or Windows' own.
 - A `D3D12` folder from a repack or another guide (1.618, 1.620) is fine with
   .6 or later.
@@ -65,9 +63,9 @@ Windows 11 uses its own runtime and needs nothing.
 
 ### "Failed to allocate upload buffer" right after the loading screen
 
-The full line is `D3D12 XDXR Error: Failed to allocate upload buffer`. Fixed
-in v2026.11.27.4: the exe now reserves the memory range the game's ray
-tracing needs as soon as it starts. Update to the latest release.
+The full line is `D3D12 XDXR Error: Failed to allocate upload buffer`. Fixed:
+the exe now reserves the memory range the game's ray tracing needs as soon
+as it starts. Build the latest `main`.
 
 ### GTX 10 or GTX 16 series card
 
@@ -92,15 +90,10 @@ second start goes straight in.
 ### Microsoft Defender reports `arden.exe` as a trojan
 
 A false positive: `arden.exe` isn't signed, and it loads and patches the
-game's exe in memory, which looks like what malware does. To be sure your copy
-is the released one, compare its SHA-256 with the one listed on the release
-page:
-
-```
-certutil -hashfile arden.exe SHA256
-```
-
-You can also build it yourself from the source (see the [README](../README.md)).
+game's exe in memory, which looks like what malware does. Arden is published
+as source only, so the only `arden.exe` to trust is the one you built
+yourself from this repository (see the [README](../README.md)); don't run a
+copy from anywhere else.
 
 ## Controls
 
@@ -149,7 +142,7 @@ offline local user, and the game carries on.
 ### `NGX evaluate feature failed 0xbad00005`
 
 When this repeats every frame, DLSS is refusing its inputs. Update the NVIDIA
-driver and try the latest release. Say in the issue whether the problem is
+driver and try the latest `main`. Say in the issue whether the problem is
 still there with DLSS off (F1 menu).
 
 ## Picture and speed
@@ -177,11 +170,11 @@ restarts the game).
 ### Wrong lighting, neon-green or wrong colours, HUD size
 
 These are known, and rendering is what's being worked on. No setting fixes
-them yet. Watch the release notes.
+them yet. Watch the repository's commits.
 
 ### Memory grows during play and the frame rate drops
 
-Fixed in v2026.11.27.4. Update to the latest release.
+Fixed. Build the latest `main`.
 
 ### C: drive full
 
