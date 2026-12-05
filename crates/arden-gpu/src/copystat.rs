@@ -153,6 +153,22 @@ pub(crate) enum C {
     /// them left as they were (`ARDEN_TABLE_SAME=1`).
     TableEntries,
     TableEntriesSame,
+    /// A list thread went by another list's epoch while what the one before
+    /// made readable was in its memo (`draw.rs` `READY_VIEWS`; forgotten, or
+    /// kept with `ARDEN_READY_LISTS=1`), and memos kept found again.
+    ReadyMemoLeft,
+    ReadyMemoKept,
+    /// Views asked of the map of views (`descriptor::viewmap`,
+    /// `ARDEN_VIEW_MAP=1`): copied from it, made into it, made in place.
+    ViewMapCopied,
+    ViewMapMade,
+    ViewMapInPlace,
+    /// Asks of the title buffers' copies a thread remembered the answer to
+    /// (`shadow.rs` `FOUND`): still good, gone stale (`ARDEN_FIND_PAGES`
+    /// says by which count), not remembered.
+    FindMemoHit,
+    FindMemoStale,
+    FindMemoMiss,
     /// Batched clamps ended by a record shaders may have written since
     /// (`ARDEN_INDIRECT_BATCH=3`).
     BatchArgsWritten,
@@ -2168,6 +2184,26 @@ pub(crate) fn log(frames: f64) {
         "  table entries not made afresh, per frame: {:.0}, {:.0} of them left as they were (ARDEN_TABLE_SAME)",
         c[C::TableEntries as usize],
         c[C::TableEntriesSame as usize]
+    );
+    tracing::info!(
+        "  views made readable, per frame: a thread's memo of them left for another list's {:.0} times, \
+         one kept found again {:.0} (ARDEN_READY_LISTS)",
+        c[C::ReadyMemoLeft as usize],
+        c[C::ReadyMemoKept as usize]
+    );
+    tracing::info!(
+        "  views asked of the map of views, per frame: {:.0} copied, {:.0} made into it, {:.0} made in place \
+         (ARDEN_VIEW_MAP)",
+        c[C::ViewMapCopied as usize],
+        c[C::ViewMapMade as usize],
+        c[C::ViewMapInPlace as usize]
+    );
+    tracing::info!(
+        "  title buffers' copies asked, per frame, of what a thread remembered: {:.0} still good, {:.0} \
+         gone stale, {:.0} not remembered (ARDEN_FIND_PAGES)",
+        c[C::FindMemoHit as usize],
+        c[C::FindMemoStale as usize],
+        c[C::FindMemoMiss as usize]
     );
     tracing::info!(
         "  tables with no room that read the same records' run of another table, per frame: {:.0}, {:.0} \

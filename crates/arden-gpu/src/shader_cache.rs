@@ -71,7 +71,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `ARDEN_HDR_CLAMP=0`, `ARDEN_SAMPLED_MARKS=1` or `ARDEN_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 62] = [
+const KEYED: [&str; 63] = [
     "ARDEN_EXACT64",
     "ARDEN_WAVE_WIDE",
     "ARDEN_WAVE_WIDE_DIGESTS",
@@ -107,6 +107,7 @@ const KEYED: [&str; 62] = [
     "ARDEN_LDS_MESH_FREE",
     "ARDEN_RAW_HIGH",
     "ARDEN_LOOPS_WAVE",
+    "ARDEN_WAVE_BRANCHES",
     "ARDEN_LDS_FIRST_INIT",
     "ARDEN_LDS_INIT_HOIST",
     "ARDEN_HDR_CLAMP",

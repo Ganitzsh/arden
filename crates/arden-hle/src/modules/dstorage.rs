@@ -2701,16 +2701,41 @@ mod stages {
 /// - BCPack: 99.5 % hits, 330-450 MB held, nothing let go. The workers went
 ///   from 1.87 to 1.45 processors (BCPack's stage 0.35 to 0.03); frame time
 ///   per draw the same both sides (5.38 us), 372 frames over 50 ms a minute
-///   against 442. To be confirmed on a quiet PC.
+///   against 442. Confirmed on a quiet PC the same evening: 1.78 to 1.44
+///   processors, 99 % hits, 340 MB, frame per draw unchanged; in play since.
 /// - zlib, 1536 MB on top: 29-40 % hits, the bound full and letting 400-670
 ///   MB go every 5 s (what the title streams again is far more than that);
 ///   inflate 0.71 to 0.38 processors, for about 1.7 GB of commit.
 ///
-/// Left off: the zlib cache. A third of a processor is not worth 1.7 GB here:
-/// the game's own private memory is 38-40 GB on a 32 GB PC (0.8-2 GB free
-/// physically in both runs, so it pages already), and a bound that does hold
-/// the pieces asked for again would not fit beside it. With more memory, or a
-/// smaller game, `ARDEN_AB=60,ARDEN_DECODED_CACHE_ZLIB_MB` measures it again.
+/// zlib measured again (2026-12-05, quiet PC, no RAM trim, the BCPack cache
+/// on both sides, `ZLIB_MB=1536`, two runs of 5 + 5 phases of 60 s):
+/// - the workers 1.34 to 0.93 and 1.26 to 1.01 processors; 40-42 % hits, the
+///   bound full from the second on phase, 18-20 GB let go in 6 on minutes;
+/// - frame time per frame 42.10 against 41.88 ms, then 41.46 against 41.86
+///   (on second): no change either time;
+/// - with it, Windows' "Pages Input/sec" (5 s reads) median 17,425, p90
+///   28,268, and "Available MBytes" median 1,005, min 504; a plain play drive
+///   the same night without it: 10,016 and 23,564, available 2,628, min 2,005.
+///   So it takes about 1.6 GB of free memory and adds about 7,000 pages read
+///   a second, although it saves 40 % of zlib's reads. That counter mixes
+///   file reads through the system cache (ours are buffered,
+///   `ARDEN_DSTORAGE_IO=handles`) with memory read back from the paging file.
+///   Split on a plain drive the same night (`ARDEN_DSTORAGE_STAGES=1`, 4 min
+///   at 5 s): "Pages Output/sec" median 0, max 4.8, and the paging file's use
+///   flat at 1.4 %, so nothing written was paged out. Pages in, median
+///   11,979 a second (47 MB/s), are our reads: 104 MB/s of sources read
+///   (median, p90 149) with "Copy Read Hits %" at 48 is about 54 MB/s from
+///   disk. The game does not page there; only more memory for the file cache
+///   would cut those reads, which is what the BCPack cache does for BCPack.
+///
+/// Its pieces stay held in the off phases, so an A/B in one run sees only the
+/// processor side; the memory is paid on both.
+///
+/// Left off: the zlib cache. A quarter to a third of a processor does not show
+/// in frames, and it takes 1.3-1.5 GB from the 1.5-2.6 GB the PC has free:
+/// the game's own private memory is 38-40 GB on a 32 GB PC. With more memory,
+/// or a smaller game, `ARDEN_AB=60,ARDEN_DECODED_CACHE_ZLIB_MB` measures it
+/// again.
 mod decoded_cache {
     use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -2983,6 +3008,340 @@ mod decoded_cache {
     }
 }
 
+/// How often the same compressed bytes are decoded again
+/// (`ARDEN_DSTORAGE_REPEATS=1`, off; read once; any build): each zlib or
+/// BCPack request's source is hashed after it is read, with its options and
+/// sizes, and the decode's time taken (the inflate before BCPack, and the
+/// unpacking into the destination). Every 5 s, and counted from the start:
+/// - requests, the distinct ones (by bytes, and by file, offset and length),
+///   the repeats and the seconds their decoding took;
+/// - how many distinct ones were seen once, twice, 3-4, 5-8 and more times,
+///   with their decoded bytes (what a cache of each group would hold);
+/// - for the repeats: the time since the same bytes were last asked for;
+///   whether they came from the same file place; whether they went to the
+///   same destination as then and, if so, whether that memory still held
+///   them by our books (no other streamed piece written over any of it
+///   since) or was written over, and, hashed there before and after the
+///   write, whether it already held exactly those bytes (which sees the
+///   title's own writes too: where it did, the decode could be skipped);
+///   and whether the title freed physical pages anywhere in between;
+/// - the title's memory calls since the last line ([`super::xmem::asks`]).
+///
+/// Why: the four workers are 1.3 to 2.2 processors on the drive
+/// (timeline1, 2026-12-04). dsrep1 (2026-12-04) found 98 % of the drive's
+/// requests repeats, 1.07 of its 1.08 processors of decoding. The title is
+/// told no memory budget, and its pools are fixed reservations sized for the
+/// console (arena-core, 2026-12-04). Within seconds into memory that was
+/// written over is a title evicting inside its pools (a cache of decoded
+/// pieces is the lever); into memory that still holds the same bytes is the
+/// title asking again for what it has (a fault of ours to find); tens of
+/// seconds is a route that comes back past the same places. Nothing changes
+/// but the count; the hash (a word at a time, not cryptographic: a count,
+/// not an identity) costs its own time, given apart.
+// shortcut: a page destination's place is its first page's number with the
+// offset in it, its pages taken as one run from there; "written over" sees
+// only streamed pieces, not the title's own CPU or GPU writes.
+mod repeats {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var_os("ARDEN_DSTORAGE_REPEATS").is_some_and(|v| v == "1");
+            if on {
+                tracing::info!("dstorage: repeated requests counted, a line every 5 s (ARDEN_DSTORAGE_REPEATS)");
+            }
+            on
+        })
+    }
+
+    /// A request's bytes and shape: (hash of the source, source bytes, options, destination bytes).
+    type Key = (u64, u64, u64, u64);
+    /// Where a request's bytes come from: (file object or memory address, offset, source bytes).
+    pub(super) type FilePlace = (u64, u64, u64);
+
+    /// Per distinct request.
+    struct Entry {
+        times: u32,
+        /// When last asked for, ms from the start.
+        last_ms: u64,
+        /// Where it went then ([`place`]).
+        destination: u64,
+        /// Where it came from then.
+        file: FilePlace,
+        /// The title's physical-page frees counted by then.
+        frees: u64,
+    }
+
+    #[derive(Default)]
+    struct Books {
+        seen: HashMap<Key, Entry>,
+        /// Times each file place was read.
+        files: HashMap<FilePlace, u32>,
+        /// What each stretch of destination last held: start -> (end, key).
+        /// The stretches do not overlap: a write removes those it touches.
+        written: BTreeMap<u64, (u64, Key)>,
+    }
+
+    impl Books {
+        /// Notes `key` written over [start, end): whether the same stretch
+        /// held exactly it before.
+        fn write(&mut self, start: u64, end: u64, key: Key) -> bool {
+            let held = self.written.get(&start) == Some(&(end, key));
+            let touched: Vec<u64> = self
+                .written
+                .range(..end)
+                .rev()
+                .take_while(|(_, (e, _))| *e > start)
+                .map(|(&s, _)| s)
+                .collect();
+            for s in touched {
+                self.written.remove(&s);
+            }
+            self.written.insert(start, (end, key));
+            held
+        }
+    }
+
+    static BOOKS: Mutex<Option<Books>> = Mutex::new(None);
+    /// From the start: requests, repeats, decode ns of all, of repeats,
+    /// source bytes of repeats, destination bytes of repeats, hash ns, then
+    /// the repeats' places (`SAME_*`), then repeats by the time since the
+    /// last (`GAPS`).
+    static COUNTS: [AtomicU64; GAP_AT + GAPS.len()] = [const { AtomicU64::new(0) }; GAP_AT + GAPS.len()];
+    const REQUESTS: usize = 0;
+    const REPEATS: usize = 1;
+    const DECODE_NS: usize = 2;
+    const REPEAT_NS: usize = 3;
+    const REPEAT_SOURCE: usize = 4;
+    const REPEAT_DESTINATION: usize = 5;
+    const HASH_NS: usize = 6;
+    /// Repeats from the same file place as the last time.
+    const SAME_FILE: usize = 7;
+    /// Repeats to the same destination as the last time.
+    const SAME_PLACE: usize = 8;
+    /// Of those, the memory still holding them by our books.
+    const STILL_HELD: usize = 9;
+    /// Repeats with physical pages freed by the title since the last time.
+    const FREED_BETWEEN: usize = 10;
+    /// Same-destination repeats whose destination was hashed before and
+    /// after the write, and of those, the ones it already held exactly.
+    const CHECKED: usize = 11;
+    const UNCHANGED: usize = 12;
+    const GAP_AT: usize = 13;
+    /// Upper ends of the gaps between repeats, ms, and their names.
+    const GAPS: [(u64, &str); 6] =
+        [(1_000, "<1 s"), (5_000, "1-5 s"), (30_000, "5-30 s"), (120_000, "30-120 s"), (300_000, "2-5 min"), (u64::MAX, ">5 min")];
+    /// The groups by times seen, and their names.
+    const GROUPS: [&str; 5] = ["once", "twice", "3-4", "5-8", ">8"];
+    static LAST: AtomicU64 = AtomicU64::new(0);
+
+    fn epoch() -> Instant {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        *EPOCH.get_or_init(Instant::now)
+    }
+
+    fn group(times: u32) -> usize {
+        match times {
+            0..=1 => 0,
+            2 => 1,
+            3..=4 => 2,
+            5..=8 => 3,
+            _ => 4,
+        }
+    }
+
+    /// The bucket of a gap of `ms` between two asks for the same bytes.
+    pub(super) fn gap(ms: u64) -> usize {
+        GAPS.iter().position(|&(end, _)| ms < end).unwrap_or(GAPS.len() - 1)
+    }
+
+    /// A destination's place: an address as it is; with page numbers, the
+    /// first page's number with the offset in it, the top bit set.
+    pub(super) fn place(address: usize, first_page: Option<usize>, page_offset: u64) -> u64 {
+        match first_page {
+            Some(page) => (1 << 63) | ((page as u64) << 16) | (page_offset & 0xffff),
+            None => address as u64,
+        }
+    }
+
+    /// A word-at-a-time hash of `bytes` (FxHash's multiplier, the length mixed in).
+    pub(super) fn hash(bytes: &[u8]) -> u64 {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = bytes.len() as u64;
+        let mut words = bytes.chunks_exact(8);
+        for w in &mut words {
+            let w = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+        }
+        for &b in words.remainder() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        h
+    }
+
+    /// One request about to be decoded: whether its bytes were seen before.
+    pub(super) struct Seen {
+        repeat: bool,
+        /// A repeat to the same destination as the last time: its bytes
+        /// are hashed before and after the write ([`Seen::check`]).
+        pub(super) same_place: bool,
+        source: u64,
+        destination: u64,
+    }
+
+    /// Notes a request's `source` bytes (read from `file`, with `options`,
+    /// `size` destination bytes at `destination`, a [`place`]); `None` when
+    /// the count is not asked for.
+    pub(super) fn note(options: u64, source: &[u8], file: FilePlace, size: u64, destination: u64) -> Option<Seen> {
+        if !on() {
+            return None;
+        }
+        let began = Instant::now();
+        let key = (hash(source), source.len() as u64, options, size);
+        COUNTS[HASH_NS].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+        let now = epoch().elapsed().as_millis() as u64;
+        let frees = super::super::xmem::asks::frees();
+        let (before, held) = {
+            let mut books = BOOKS.lock().unwrap_or_else(|e| e.into_inner());
+            let books = books.get_or_insert_with(Books::default);
+            *books.files.entry(file).or_insert(0) += 1;
+            let held = books.write(destination, destination.saturating_add(size), key);
+            let entry = books
+                .seen
+                .entry(key)
+                .or_insert(Entry { times: 0, last_ms: now, destination, file, frees });
+            let before = (entry.times > 0).then_some((entry.last_ms, entry.destination, entry.file, entry.frees));
+            entry.times = entry.times.saturating_add(1);
+            entry.last_ms = now;
+            entry.destination = destination;
+            entry.file = file;
+            entry.frees = frees;
+            (before, held)
+        };
+        if let Some((last_ms, last_place, last_file, last_frees)) = before {
+            COUNTS[GAP_AT + gap(now.saturating_sub(last_ms))].fetch_add(1, Relaxed);
+            if last_file == file {
+                COUNTS[SAME_FILE].fetch_add(1, Relaxed);
+            }
+            if last_place == destination {
+                COUNTS[SAME_PLACE].fetch_add(1, Relaxed);
+                if held {
+                    COUNTS[STILL_HELD].fetch_add(1, Relaxed);
+                }
+            }
+            if frees != last_frees {
+                COUNTS[FREED_BETWEEN].fetch_add(1, Relaxed);
+            }
+        }
+        let same_place = before.is_some_and(|(_, place, _, _)| place == destination);
+        Some(Seen { repeat: before.is_some(), same_place, source: source.len() as u64, destination: size })
+    }
+
+    impl Seen {
+        /// A hash of the destination's bytes, timed with the hashing.
+        pub(super) fn check(bytes: &[u8]) -> u64 {
+            let began = Instant::now();
+            let h = hash(bytes);
+            COUNTS[HASH_NS].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+            h
+        }
+
+        /// Its decode took `took`; `unchanged`, for a destination hashed
+        /// before and after, whether it already held what was written.
+        pub(super) fn decoded(self, took: Duration, unchanged: Option<bool>) {
+            if let Some(unchanged) = unchanged {
+                COUNTS[CHECKED].fetch_add(1, Relaxed);
+                COUNTS[UNCHANGED].fetch_add(u64::from(unchanged), Relaxed);
+            }
+            let ns = took.as_nanos() as u64;
+            COUNTS[REQUESTS].fetch_add(1, Relaxed);
+            COUNTS[DECODE_NS].fetch_add(ns, Relaxed);
+            if self.repeat {
+                COUNTS[REPEATS].fetch_add(1, Relaxed);
+                COUNTS[REPEAT_NS].fetch_add(ns, Relaxed);
+                COUNTS[REPEAT_SOURCE].fetch_add(self.source, Relaxed);
+                COUNTS[REPEAT_DESTINATION].fetch_add(self.destination, Relaxed);
+            }
+            line_due();
+        }
+    }
+
+    /// Writes the line if 5 s went by since the last; one worker does.
+    fn line_due() {
+        let now = epoch().elapsed().as_millis() as u64;
+        let last = LAST.load(Relaxed);
+        if now < last + 5_000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        let since = Duration::from_millis(now.max(1));
+        let c: [u64; GAP_AT + GAPS.len()] = std::array::from_fn(|i| COUNTS[i].load(Relaxed));
+        let (requests, repeats, decode, repeat_ns) = (c[REQUESTS], c[REPEATS], c[DECODE_NS], c[REPEAT_NS]);
+        // Distinct ones and their decoded bytes by times seen.
+        let (distinct, places, by_times, bytes_by_times) = {
+            let books = BOOKS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut by = [0u64; GROUPS.len()];
+            let mut bytes = [0u64; GROUPS.len()];
+            for (key, entry) in books.iter().flat_map(|b| b.seen.iter()) {
+                let g = group(entry.times);
+                by[g] += 1;
+                bytes[g] += key.3;
+            }
+            let distinct = books.as_ref().map_or(0, |b| b.seen.len());
+            let places = books.as_ref().map_or(0, |b| b.files.len());
+            (distinct, places, by, bytes)
+        };
+        let share = |part: u64, all: u64| 100.0 * part as f64 / all.max(1) as f64;
+        let seconds = |ns: u64| ns as f64 / 1e9;
+        let groups = GROUPS
+            .iter()
+            .zip(by_times.iter().zip(bytes_by_times))
+            .map(|(name, (n, bytes))| format!("{name} {n} ({} MB)", bytes >> 20))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let gaps = GAPS
+            .iter()
+            .enumerate()
+            .map(|(i, (_, name))| format!("{name} {}", c[GAP_AT + i]))
+            .collect::<Vec<_>>()
+            .join(", ");
+        tracing::info!(
+            "dstorage repeats since the start ({:.0} s): {requests} decoded requests, {distinct} distinct by bytes, {places} by file place, {repeats} repeats ({:.1} %, {} MB compressed, {} MB decoded); of the repeats: from the same file place as the last time {}, to the same destination {} (of which still holding them by our books {}; hashed before and after the write {}, of which it already held exactly those bytes {}), with physical pages freed in between {}; decoding {:.2} s in all ({:.2} processors), {:.2} s of it repeats ({:.1} %); distinct ones by times seen (their decoded MB): {groups}; repeats by the time since the last: {gaps}; hashing {:.2} s; the title's memory calls since the last line: {}",
+            since.as_secs_f64(),
+            share(repeats, requests),
+            c[REPEAT_SOURCE] >> 20,
+            c[REPEAT_DESTINATION] >> 20,
+            c[SAME_FILE],
+            c[SAME_PLACE],
+            c[STILL_HELD],
+            c[CHECKED],
+            c[UNCHANGED],
+            c[FREED_BETWEEN],
+            seconds(decode),
+            decode as f64 / since.as_nanos().max(1) as f64,
+            seconds(repeat_ns),
+            share(repeat_ns, decode),
+            seconds(c[HASH_NS]),
+            super::super::xmem::asks::take_line(),
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn books_write_holds(writes: &[(u64, u64, u64)]) -> Vec<bool> {
+        let mut books = Books::default();
+        writes.iter().map(|&(s, e, k)| books.write(s, e, (k, 0, 0, 0))).collect()
+    }
+}
+
+/// Whether dstorage's repeats are counted (`ARDEN_DSTORAGE_REPEATS=1`); the
+/// title's memory calls are counted beside them then.
+pub(crate) fn counting_repeats() -> bool {
+    repeats::on()
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 /// `landed` is called once the source of a decoded read is read.
 fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
@@ -3059,11 +3418,27 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     clock.lap(stages::READ, source.len());
     landed();
+    // (`ARDEN_DSTORAGE_REPEATS=1`: whether these bytes were decoded before,
+    // and what decoding them takes now.)
+    let seen = repeats::on()
+        .then(|| {
+            let first_page = (options & PAGE_DESTINATION != 0 && !request.destination.is_null())
+                // SAFETY: with page numbers the destination is the title's
+                // list of them, one at least (as `read_list` reads it).
+                .then(|| unsafe { request.destination.cast::<usize>().read_volatile() });
+            let destination = repeats::place(request.destination as usize, first_page, request.page_offset);
+            let file = (request.source as u64, request.offset, u64::from(request.source_size));
+            repeats::note(options, &source, file, u64::from(request.destination_size), destination)
+        })
+        .flatten();
+    let mut repeat_took = std::time::Duration::ZERO;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
+        let began = seen.is_some().then(std::time::Instant::now);
         let mut packed = Scratch::zeroed(request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
+        repeat_took += began.map_or(std::time::Duration::ZERO, |b| b.elapsed());
         clock.lap(stages::INFLATE, n);
         Held::Scratch(packed)
     } else {
@@ -3074,8 +3449,15 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     let mut decoded = std::time::Duration::ZERO;
     // (The decoded bytes, copied out of the destination, to keep.)
     let mut fresh: Option<std::sync::Arc<[u8]>> = None;
+    // (ARDEN_DSTORAGE_REPEATS: a repeat to the same destination is hashed
+    // there before and after; once, should the write be made again.)
+    let check = seen.as_ref().is_some_and(|s| s.same_place);
+    let mut hashes: Option<(u64, Option<u64>)> = None;
     into_destination(request, size, |out| {
-        let at = clock.now();
+        if check && hashes.is_none() {
+            hashes = Some((repeats::Seen::check(out), None));
+        }
+        let at = clock.now().or_else(|| seen.is_some().then(std::time::Instant::now));
         let made = match tables {
             Some(tables) => bcpack::decode(bc, &source, out, tables)
                 .map(|()| out.len())
@@ -3090,8 +3472,17 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
         {
             fresh = out.get(..n).map(std::sync::Arc::from);
         }
+        if let Some((_, after @ None)) = &mut hashes
+            && made.is_ok()
+        {
+            *after = Some(repeats::Seen::check(out));
+        }
         made
     })?;
+    if let Some(seen) = seen {
+        let unchanged = hashes.and_then(|(before, after)| after.map(|after| after == before));
+        seen.decoded(repeat_took + decoded, unchanged);
+    }
     if let (Some((kind, key)), Some(bytes)) = (keep, fresh) {
         decoded_cache::keep(kind, key, bytes);
     }
@@ -5206,6 +5597,48 @@ mod tests {
         assert_eq!(decoded_cache::kind(ZLIB, 1), Some(decoded_cache::BCPACK), "zlib then BCPack is BCPack's");
         assert_eq!(decoded_cache::kind(0, 0), None, "raw copies are not kept");
         assert_ne!(decoded_cache::path_hash("a.pak"), decoded_cache::path_hash("b.pak"));
+    }
+
+    #[test]
+    fn a_repeat_hashes_alike_and_a_changed_byte_does_not() {
+        let bytes: Vec<u8> = (0..1003u32).map(|i| (i * 7 + 3) as u8).collect();
+        assert_eq!(repeats::hash(&bytes), repeats::hash(&bytes.clone()), "the same bytes");
+        let mut changed = bytes.clone();
+        changed[1001] ^= 1; // (in the tail past the last whole word)
+        assert_ne!(repeats::hash(&bytes), repeats::hash(&changed), "a byte of the tail");
+        changed[1001] ^= 1;
+        changed[8] ^= 1;
+        assert_ne!(repeats::hash(&bytes), repeats::hash(&changed), "a byte of a word");
+        assert_ne!(repeats::hash(&bytes[..1002]), repeats::hash(&bytes), "the length");
+    }
+
+    #[test]
+    fn a_repeat_gap_falls_in_its_bucket() {
+        assert_eq!(repeats::gap(0), 0, "at once");
+        assert_eq!(repeats::gap(999), 0);
+        assert_eq!(repeats::gap(1_000), 1, "a second is 1-5 s");
+        assert_eq!(repeats::gap(29_999), 2);
+        assert_eq!(repeats::gap(120_000), 4, "two minutes are 2-5 min");
+        assert_eq!(repeats::gap(u64::MAX), 5, "the last bucket takes the rest");
+    }
+
+    #[test]
+    fn a_destination_holds_a_piece_until_another_touches_it() {
+        // (start, end, piece): whether the stretch held exactly that piece already.
+        let held = repeats::books_write_holds(&[
+            (100, 200, 1), // first time
+            (100, 200, 1), // again, nothing in between: held
+            (150, 250, 2), // another piece over its tail
+            (100, 200, 1), // written over: not held
+            (300, 400, 3),
+            (200, 300, 4), // touching both neighbours' ends, not their bytes
+            (100, 200, 1), // still held
+            (300, 400, 3), // still held
+            (100, 200, 5), // another piece at the same stretch
+            (100, 200, 1), // not held
+        ]);
+        assert_eq!(held, [false, true, false, false, false, false, true, true, false, false]);
+        assert_ne!(repeats::place(0, Some(1), 0x10), repeats::place(0x1_0010, None, 0), "pages apart from addresses");
     }
 
     #[test]

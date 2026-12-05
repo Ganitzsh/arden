@@ -166,6 +166,8 @@ pub(crate) mod cardledger;
 mod pack;
 #[cfg(windows)]
 mod port;
+#[cfg(windows)]
+mod census;
 
 /// Whether renderer port 1 (`ARDEN_PORT_CONSTANTS`) is on, as the GPU side
 /// decides it (unset: on, except on Ampere cards). The runtime's memory side

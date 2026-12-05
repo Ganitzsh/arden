@@ -1596,8 +1596,69 @@ fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
     PAGES.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The title's memory calls, counted while dstorage's repeats are
+/// (`ARDEN_DSTORAGE_REPEATS=1`) and written on their line: whether what it
+/// is told about its memory, or physical pages it is refused or gives back,
+/// come before it streams the same bytes again.
+pub(crate) mod asks {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    pub(crate) const STATUS: usize = 0;
+    pub(crate) const WORKING_SET: usize = 1;
+    pub(crate) const ALLOCATE: usize = 2;
+    pub(crate) const ALLOCATE_REFUSED: usize = 3;
+    pub(crate) const ALLOCATE_BYTES: usize = 4;
+    pub(crate) const FREE: usize = 5;
+    pub(crate) const FREE_BYTES: usize = 6;
+    pub(crate) const TRANSFER: usize = 7;
+
+    /// The frees from the start, never set back (whether any came between two
+    /// asks for the same bytes).
+    static FREES: AtomicU64 = AtomicU64::new(0);
+
+    /// Adds `n` to count `which`, when counting.
+    pub(crate) fn add(which: usize, n: u64) {
+        if super::super::dstorage::counting_repeats() {
+            COUNTS[which].fetch_add(n, Relaxed);
+            if which == FREE {
+                FREES.fetch_add(n, Relaxed);
+            }
+        }
+    }
+
+    /// The title's physical-page frees from the start.
+    pub(crate) fn frees() -> u64 {
+        FREES.load(Relaxed)
+    }
+
+    /// The counts since the last line, which are set back to 0.
+    pub(crate) fn take_line() -> String {
+        let [status, working_set, allocate, refused, allocated, free, freed, transfer] =
+            std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+        format!(
+            "memory status {status}, working-set statistics {working_set}, physical pages asked {allocate} times ({} MB, {refused} refused), freed {free} times ({} MB), transfers {transfer}",
+            allocated >> 20,
+            freed >> 20,
+        )
+    }
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
-pub extern "system" fn XMemAllocatePhysicalPages(
+/// (Counted for [`asks`]: the call, the bytes given, a refusal.)
+pub extern "system" fn XMemAllocatePhysicalPages(flags: u64, count: *mut usize, pages: *mut usize) -> BOOL {
+    let given = allocate_physical_pages(flags, count, pages);
+    asks::add(asks::ALLOCATE, 1);
+    if given == 0 {
+        asks::add(asks::ALLOCATE_REFUSED, 1);
+    } else if !count.is_null() {
+        // SAFETY: the title's count, non-null, written by the call above.
+        asks::add(asks::ALLOCATE_BYTES, unsafe { *count }.saturating_mul(PAGE) as u64);
+    }
+    given
+}
+
+fn allocate_physical_pages(
     flags: u64,
     count: *mut usize,
     pages: *mut usize,
@@ -1689,6 +1750,8 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     if pages.is_null() {
         return 0;
     }
+    asks::add(asks::FREE, 1);
+    asks::add(asks::FREE_BYTES, n.saturating_mul(PAGE) as u64);
     // SAFETY: the title passes `n` page numbers.
     let numbers = unsafe { std::slice::from_raw_parts(pages, n) }.to_vec();
     let mut table = page_table_mut();
@@ -4324,6 +4387,7 @@ fn title_used(process_commit: usize, own: Option<u64>) -> usize {
 /// nothing may read as available; `ARDEN_TITLE_MEMORY=own` tells the
 /// title's own instead ([`title_memory`]).
 pub extern "system" fn GlobalMemoryStatusEx(status: *mut MEMORYSTATUSEX) -> BOOL {
+    asks::add(asks::STATUS, 1);
     // SAFETY: the title's structure, passed on as it gave it.
     if unsafe { windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(status) } == 0 {
         return 0;
@@ -4360,6 +4424,7 @@ fn title_memory_status(status: &mut MEMORYSTATUSEX, limit: u64, used: u64) {
 // not split by bandwidth class (GPU-optimal use reads 0); track
 // allocations per class if a title budgets from that field.
 pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
+    asks::add(asks::WORKING_SET, 1);
     if out.is_null() {
         return 0;
     }
@@ -4447,6 +4512,7 @@ fn has_working_set_tail(build: u64) -> bool {
 /// transfers involve tools memory, which a retail console has none of.
 pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     const TITLE_TO_SYSTEM: u32 = 0;
+    asks::add(asks::TRANSFER, 1);
     tracing::info!(kind, size, "XMemTransferMemory");
     if size == 0 {
         return 1;

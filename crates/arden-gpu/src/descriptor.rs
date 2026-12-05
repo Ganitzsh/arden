@@ -12,6 +12,7 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+pub(crate) mod viewmap;
 #[cfg(windows)]
 pub(crate) mod noneutral;
 #[cfg(any(windows, test))]
@@ -3135,6 +3136,26 @@ pub(crate) fn names_buffer(words: [u32; 3]) -> bool {
         }
         _ => false,
     }
+}
+
+/// Diagnostics (`crate::census::c`): the title range of the buffer the
+/// record `words` names, for what [`names_buffer`] tells is one (a constant
+/// buffer, or a buffer view of placed memory); `None` for anything else.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn buffer_range_of(words: [u32; 3]) -> Option<(u64, u64)> {
+    if !names_buffer(words) {
+        return None;
+    }
+    match view_at(words[1], words[2])? {
+        View::Constant(address, size) => Some((address, u64::from(size))),
+        view => host::buffer_range(&view),
+    }
+}
+
+/// Diagnostics (`crate::census::c`): how many shapes of placed views are known.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn shape_count() -> usize {
+    shapes_read().shapes.len()
 }
 
 /// The words of the record at `handle`, if they are a view's.

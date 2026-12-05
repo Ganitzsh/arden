@@ -93,8 +93,10 @@ pub(crate) unsafe fn rb(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESO
             }
         }
     }
+    let driver = crate::census::driver(crate::census::Call::Barrier, barriers.len() as u64);
     // SAFETY: the caller's.
     unsafe { list.ResourceBarrier(barriers) };
+    drop(driver);
 }
 
 /// An enhanced `Barrier` call with this many global, buffer and texture barriers.

@@ -484,6 +484,21 @@ pub struct Structured {
 }
 
 impl Structured {
+    /// The blocks closed by a branch on a lane mask that stays per lane: its `when` depends on
+    /// some lane's own data, not only on values the whole wave shares. These are the branches
+    /// the host's compiler sees as divergent; [`structure_wide`] can take them as the console
+    /// does.
+    pub fn lane_mask_branches(&self) -> HashSet<usize> {
+        (0..self.exits.len())
+            .filter(|&b| {
+                self.wave_any.get(b).copied().flatten().is_some()
+                    && !self.wide.contains(&b)
+                    && matches!(self.exits[b], LaneExit::Branch { when, .. }
+                        if !self.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))))
+            })
+            .collect()
+    }
+
     pub(crate) fn mask_bits(&self, low: Value, high: Option<Value>) -> Option<Bool> {
         match high {
             Some(high) => self.paired_masks.get(&(low, high)),
@@ -1670,6 +1685,40 @@ mod tests {
             Some((Atom::Lane(cmp), Bool::TRUE, Bool::FALSE))
         );
         assert_eq!(guarded(&s), 0, "{:?}", s.guards);
+    }
+
+    #[test]
+    fn lane_mask_branches_are_the_per_lane_ones() {
+        let divergent = build(
+            &[
+                0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                0xBE80_3C6A, // s_and_saveexec_b32 s0, vcc_lo
+                0xBF88_0001, // s_cbranch_execz -> 16
+                0x7E02_0280, // v_mov_b32 v1, 0
+                0x887E_007E, // 16: s_or_b32 exec_lo, exec_lo, s0
+                0x7E04_0280, // v_mov_b32 v2, 0
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let s = structure(&divergent).unwrap();
+        assert_eq!(s.lane_mask_branches(), HashSet::from([0]));
+        // Taken wave-wide, it is no longer a lane's own branch.
+        let wide = structure_wide(&divergent, &s.lane_mask_branches()).unwrap();
+        assert_eq!(wide.wide, HashSet::from([0]));
+        assert!(wide.lane_mask_branches().is_empty(), "{:?}", wide.exits);
+        // A branch on a scalar compare is the wave's already.
+        let scalar = build(
+            &[
+                0xBF06_8000, // s_cmp_eq_u32 s0, 0
+                0xBF85_0001, // s_cbranch_scc1 -> 12
+                0x7E02_0280, // v_mov_b32 v1, 0
+                0x7E04_0280, // 12: v_mov_b32 v2, 0
+                S_ENDPGM,
+            ],
+            false,
+        );
+        assert!(structure(&scalar).unwrap().lane_mask_branches().is_empty());
     }
 
     #[test]

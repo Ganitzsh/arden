@@ -122,6 +122,105 @@ struct Region {
     /// Our own view of the stretch; the heap was opened on it and every placed buffer keeps it
     /// alive, so the title's own views of the same pages stay free to change.
     view: std::sync::Arc<crate::inplace::SectionView>,
+    /// One buffer over all of it ([`whole`]), placed when first asked for.
+    whole: Option<std::sync::Arc<Whole>>,
+}
+
+/// One buffer placed over a whole region, for root views found by
+/// arithmetic (`ARDEN_PORT_ROOTS=1`, [`roots`]): a title address in the
+/// region is `gpu + (address - start)` on the card. A list that binds one
+/// keeps it until it is reset (`HostList::keep_port_whole`), and with it our
+/// view of the pages, so a region forgotten meanwhile still reads what its
+/// pages held.
+pub(crate) struct Whole {
+    /// Released before `_view`: the heap under it was opened on that view.
+    pub(crate) buffer: ID3D12Resource,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    /// The card's address of the title's byte at `start`.
+    pub(crate) gpu: u64,
+    _view: std::sync::Arc<crate::inplace::SectionView>,
+}
+
+// SAFETY: D3D12 resources are free-threaded; the view is only held.
+unsafe impl Send for Whole {}
+// SAFETY: as above; nothing of it is written after it is made.
+unsafe impl Sync for Whole {}
+
+/// Moves each time a region goes, so what was found of [`whole`] before
+/// is looked up again (`State::port_root`).
+static GONE: AtomicU64 = AtomicU64::new(0);
+
+/// [`GONE`]'s count.
+pub(crate) fn gone_count() -> u64 {
+    GONE.load(Ordering::Acquire)
+}
+
+/// `ARDEN_PORT_ROOTS=1` (off; `ARDEN_AB` flips it in a run): a root
+/// constant buffer at an address of renderer port 1 is bound by arithmetic
+/// through the region's [`Whole`] buffer, not looked up among the title's
+/// buffers and refreshed (`draw.rs` `State::port_root`). Step A of
+/// the parent fork's `LISTS-NEXT.md`.
+pub(crate) fn roots() -> bool {
+    on() && crate::asked_for!("ARDEN_PORT_ROOTS") && !narrowed()
+}
+
+/// `ARDEN_PORT_LIGHT=1` (off; `ARDEN_AB` flips it in a run): a view record
+/// (`crate::light`) of a constant buffer or a buffer view read by shaders
+/// whose bytes lie in a region is made from the region's [`Whole`] buffer:
+/// one home slot a region, its first byte by arithmetic, no lookup among
+/// the title's buffers and no ask to bring them up to date (`draw.rs`
+/// `State::port_light`). Step A of the parent fork's `LISTS-NEXT.md`.
+pub(crate) fn light() -> bool {
+    on() && crate::asked_for!("ARDEN_PORT_LIGHT") && !narrowed()
+}
+
+/// Whether the title's barriers are narrowed to the buffers they name
+/// (`ARDEN_NARROW_BARRIERS`). A read through a [`Whole`] buffer is ordered
+/// after the card's write through another buffer over the same pages by a
+/// barrier that names no resource (a UAV barrier without one, or a global
+/// barrier), which is what the title's barriers become otherwise; a barrier
+/// naming the writer's buffer does not name the whole one. So both switches
+/// above are off while barriers are narrowed.
+fn narrowed() -> bool {
+    crate::host::place::narrow_groups() || crate::host::place::narrow_legacy() || crate::host::place::narrow_place()
+}
+
+/// Whether `address` lies in a region (a quick look, no lock).
+pub(crate) fn holds(address: u64) -> bool {
+    let hi = BOUNDS[1].load(Ordering::Relaxed);
+    hi != 0 && address < hi && address >= BOUNDS[0].load(Ordering::Relaxed)
+}
+
+/// The [`Whole`] buffer of the region holding `address`, placed now if it
+/// was not yet; `None` if no region holds it or the host refused.
+pub(crate) fn whole(address: u64) -> Option<std::sync::Arc<Whole>> {
+    let host = crate::host::host()?;
+    whole_in(&host.device, address)
+}
+
+fn whole_in(device: &ID3D12Device, address: u64) -> Option<std::sync::Arc<Whole>> {
+    let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let r = regions.iter_mut().find(|r| r.start <= address && address < r.end)?;
+    if r.whole.is_none() {
+        match crate::inplace::place(device, &r.heap, 0, r.end - r.start) {
+            Ok(buffer) => {
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                tracing::info!(
+                    start = format_args!("{:#x}", r.start),
+                    bytes = r.end - r.start,
+                    "renderer port 1: one buffer over the whole region, for root views found by arithmetic"
+                );
+                r.whole = Some(std::sync::Arc::new(Whole { buffer, start: r.start, end: r.end, gpu, _view: r.view.clone() }));
+            }
+            Err(e) => {
+                tracing::warn!(start = format_args!("{:#x}", r.start), "renderer port 1: no buffer over the whole region ({e}); root views looked up as before");
+                return None;
+            }
+        }
+    }
+    r.whole.clone()
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
@@ -260,7 +359,7 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
                 view = format_args!("{:#x}", view.base()),
                 "renderer port 1: a stretch of the title's graphics memory opened as a host heap through a view of ours"
             );
-            Ok(Region { start: first, end: first + bytes, section, heap, view })
+            Ok(Region { start: first, end: first + bytes, section, heap, view, whole: None })
         }
         Err(e) => Err((5, format!("refused by the host: {e}"))),
     }
@@ -290,6 +389,9 @@ pub(crate) fn forget(at: usize, len: usize) {
         keep
     });
     STATS[7].fetch_add((before - regions.len()) as u64, Ordering::Relaxed);
+    if before != regions.len() {
+        GONE.fetch_add(1, Ordering::Release);
+    }
     bounds(&regions);
 }
 
@@ -311,6 +413,9 @@ pub(crate) fn section_gone(section: usize) {
         r.section != section
     });
     STATS[7].fetch_add((before - regions.len()) as u64, Ordering::Relaxed);
+    if before != regions.len() {
+        GONE.fetch_add(1, Ordering::Release);
+    }
     bounds(&regions);
 }
 /// Whether `[at, at + len)` touches ported memory (a quick look).
@@ -440,6 +545,16 @@ mod tests {
             let second = place_in(&device, base + 6 * K as u64, 100).unwrap_or_else(|e| panic!("not placed: {e:?}"));
             assert_eq!(REGIONS.lock().unwrap().len(), regions, "one region for the stretch");
             assert_eq!(second.bias, 0);
+            // One buffer over the whole region: a title address is found by arithmetic, and
+            // reads what the title buffer placed over it reads.
+            let whole = whole_in(&device, start).expect("the region's whole buffer");
+            assert!(whole.start <= start && start + len <= whole.end);
+            assert!(std::sync::Arc::ptr_eq(&whole, &whole_in(&device, base + 6 * K as u64).unwrap()), "placed once a region");
+            assert_eq!(whole.gpu % K as u64, 0, "so a root view's alignment is its title address's");
+            let got = rig.fetch(&whole.buffer, start - whole.start, len as usize).unwrap();
+            assert!(got == std::slice::from_raw_parts(start as *const u8, len as usize), "the whole buffer reads the title's bytes");
+            assert!(holds(start));
+            let gone = gone_count();
             // The title's own views may change under the heap: ours is a view of the section,
             // not of their placeholders. Protect one read-only and unmap the other; the placed
             // buffer reads the section's committed pages all the same. What the placed buffer
@@ -467,6 +582,13 @@ mod tests {
             assert!(got == expected, "the placed buffer keeps its pages");
             drop((placed, second));
             forget(base as usize, 8 * K);
+            // The region forgotten: it is not found any more, and the whole buffer a list still
+            // holds keeps its pages.
+            assert!(gone_count() > gone, "a region went");
+            assert!(whole_in(&device, start).is_none(), "the region is not found");
+            let got = rig.fetch(&whole.buffer, start - whole.start, len as usize).unwrap();
+            assert!(got == expected, "the whole buffer keeps its pages");
+            drop(whole);
             assert!(mem::UnmapViewOfFile2(process, views[0], mem::MEM_PRESERVE_PLACEHOLDER) != 0, "the title's own view can be unmapped");
             crate::inplace::views_gone(base as usize, 8 * K);
             mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE);

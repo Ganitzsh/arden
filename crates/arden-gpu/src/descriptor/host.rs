@@ -782,8 +782,10 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
         null_for(view, at);
         return None;
     };
+    let driver = crate::census::driver(crate::census::Call::View, 1);
     // SAFETY: a slot of our heap, a live texture of the view's kind.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    drop(driver);
     NEUTRAL_KINDS[kind as usize].fetch_add(1, Ordering::Relaxed);
     Some(texture.clone())
 }
@@ -4029,8 +4031,10 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
         ..Default::default()
     };
+    let driver = crate::census::driver(crate::census::Call::Sampler, 1);
     // SAFETY: a slot of a sampler heap of ours.
     unsafe { host.device.CreateSampler(&desc, at) };
+    drop(driver);
 }
 
 /// The queue of textures picked by index, locked by place `site`
@@ -6368,8 +6372,10 @@ impl HostHeap {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
         }
         let Some(host) = host() else { return };
+        let driver = crate::census::driver(crate::census::Call::Copy, 1);
         // SAFETY: a slot of our heap, and one of this thread's heap.
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        drop(driver);
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -6465,7 +6471,9 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        let Some(host) = host() else { return };
+        if host().is_none() {
+            return;
+        }
         let Some(range) = raw_view_range(buffer, offset, len, &RAW_SRV_CUTS) else {
             self.null_raw_at(index);
             return;
@@ -6483,11 +6491,10 @@ impl HostHeap {
                 },
             },
         };
-        // SAFETY: a slot of our heap and a live buffer covering the range.
-        unsafe {
-            host.device
-                .CreateShaderResourceView(buffer, Some(&desc), self.at(index))
-        };
+        let driver = crate::census::driver(crate::census::Call::View, 1);
+        // (A slot of our heap and a live buffer covering the range.)
+        super::viewmap::srv(Some(buffer), Some(&desc), self.at(index));
+        drop(driver);
         self.put(index);
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
@@ -6528,6 +6535,7 @@ impl HostHeap {
                 },
             },
         };
+        let driver = crate::census::driver(crate::census::Call::View, 1);
         // SAFETY: a slot of our heap and a live buffer covering the range.
         unsafe {
             host.device.CreateUnorderedAccessView(
@@ -6537,6 +6545,7 @@ impl HostHeap {
                 self.at(index),
             )
         };
+        drop(driver);
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 1);
@@ -6558,6 +6567,7 @@ impl HostHeap {
                 },
             },
         };
+        let driver = crate::census::driver(crate::census::Call::View, 1);
         // SAFETY: a slot of our heap; a null resource is allowed with a desc.
         unsafe {
             host.device.CreateUnorderedAccessView(
@@ -6567,6 +6577,7 @@ impl HostHeap {
                 self.at(index),
             )
         };
+        drop(driver);
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
@@ -6612,11 +6623,13 @@ impl HostHeap {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
         };
+        let driver = crate::census::driver(crate::census::Call::View, 1);
         // SAFETY: a slot of our heap; the memory is the caller's.
         unsafe {
             host.device
                 .CreateConstantBufferView(Some(&desc), self.at(index))
         };
+        drop(driver);
         self.put(index);
         // A program that reads it as raw bytes reads its twin.
         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
@@ -6635,8 +6648,10 @@ impl HostHeap {
                     },
                 },
             };
+            let driver = crate::census::driver(crate::census::Call::View, 1);
             // SAFETY: as above, and a slot of our heaps.
             unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
+            drop(driver);
         }
         self.twin_made(index, twin.is_some());
         self.write_stride(index, 0);
@@ -6660,12 +6675,14 @@ impl HostHeap {
         let Some((cbv, Some(raw))) = constant_descs(base, width, gpu, size) else {
             return false;
         };
+        let driver = crate::census::driver(crate::census::Call::View, 2);
         // SAFETY: slots of our heaps; the ranges lie in the live buffer (a
         // zero location makes a null constant buffer view).
         unsafe {
             host.device.CreateConstantBufferView(Some(&cbv), self.at(index));
             host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
         }
+        drop(driver);
         self.put(index);
         self.twin_made(index, true);
         self.write_stride(index, 0);
@@ -6706,8 +6723,10 @@ impl HostHeap {
         } else {
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
         };
+        let driver = crate::census::driver(crate::census::Call::Copy, 1);
         // SAFETY: a slot of our heap, and one of this thread's heap slots.
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, kind) };
+        drop(driver);
     }
 
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -6874,6 +6893,7 @@ impl HostHeap {
         tabled_read: bool,
         batch: Option<&mut QueueBatch>,
     ) -> Option<(View, bool)> {
+        let _making = crate::census::making(crate::census::Maker::Tables);
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -7146,8 +7166,10 @@ impl HostHeap {
             if !still {
                 continue;
             }
+            let driver = crate::census::driver(crate::census::Call::View, 1);
             // SAFETY: a slot of this heap and a live host structure.
             unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
+            drop(driver);
             self.put(index);
             self.keep(index, Some(kept.clone()));
         }
@@ -7881,12 +7903,11 @@ fn buffer_srv_on(
     if desc.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
-    let host = host()?;
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(resource, Some(&desc), at)
-    };
+    host()?;
+    let driver = crate::census::driver(crate::census::Call::View, 1);
+    // (A live buffer and a slot of our heap.)
+    super::viewmap::srv(Some(resource), Some(&desc), at);
+    drop(driver);
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
@@ -7897,12 +7918,12 @@ fn buffer_srv_on(
                 StructureByteStride: 0,
                 Flags: D3D12_BUFFER_SRV_FLAG_RAW,
             };
-            // SAFETY: a live buffer and a slot of our heap.
-            let start = unsafe {
-                host.device
-                    .CreateShaderResourceView(resource, Some(&desc), twin);
-                resource.GetGPUVirtualAddress() + first * 4
-            };
+            let driver = crate::census::driver(crate::census::Call::View, 1);
+            // (A live buffer and a slot of our heap.)
+            super::viewmap::srv(Some(resource), Some(&desc), twin);
+            // SAFETY: a plain query of a live buffer.
+            let start = unsafe { resource.GetGPUVirtualAddress() } + first * 4;
+            drop(driver);
             if by > 0 && !(beside(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
@@ -8004,12 +8025,11 @@ fn buffer_uav(
         );
         return None;
     }
-    let host = host()?;
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device
-            .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
-    };
+    host()?;
+    let driver = crate::census::driver(crate::census::Call::View, 1);
+    // (A live buffer and a slot of our heap.)
+    super::viewmap::uav(Some(&shadow.buffer), Some(&desc), at);
+    drop(driver);
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
@@ -8021,12 +8041,12 @@ fn buffer_uav(
                 CounterOffsetInBytes: 0,
                 Flags: D3D12_BUFFER_UAV_FLAG_RAW,
             };
-            // SAFETY: a live buffer and a slot of our heap.
-            let start = unsafe {
-                host.device
-                    .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
-            };
+            let driver = crate::census::driver(crate::census::Call::View, 1);
+            // (A live buffer and a slot of our heap.)
+            super::viewmap::uav(Some(&shadow.buffer), Some(&desc), twin);
+            // SAFETY: a plain query of a live buffer.
+            let start = unsafe { shadow.buffer.GetGPUVirtualAddress() } + first * 4;
+            drop(driver);
             if by > 0 && !(beside(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
@@ -8232,20 +8252,23 @@ fn constant_twinned(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> bool {
-    let Some(host) = host() else { return false };
+    if host().is_none() {
+        return false;
+    }
     // SAFETY: a live buffer.
     let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
     let Some((cbv, raw)) = constant_descs(base, width, gpu, size) else {
         return false;
     };
-    // SAFETY: slots of our heaps; the ranges lie in the live buffer.
-    unsafe {
-        host.device.CreateConstantBufferView(Some(&cbv), at);
-        match raw {
-            Some(raw) => host.device.CreateShaderResourceView(buffer, Some(&raw), twin),
-            None => null_buffer_view(twin),
-        }
+    // (A null twin is counted on its own, by `null_buffer_view`.)
+    let driver = crate::census::driver(crate::census::Call::View, 1 + u64::from(raw.is_some()));
+    // (Slots of our heaps; the ranges lie in the live buffer.)
+    super::viewmap::cbv(&cbv, at);
+    match raw {
+        Some(raw) => super::viewmap::srv(Some(buffer), Some(&raw), twin),
+        None => null_buffer_view(twin),
     }
+    drop(driver);
     crate::port_cbv::twinned();
     true
 }
@@ -8331,13 +8354,13 @@ fn make_twinned(
                 BufferLocation: gpu,
                 SizeInBytes: constant_bytes(size),
             };
-            // SAFETY: slots of our heap; the range lies in the host copy.
-            unsafe {
-                device.CreateConstantBufferView(Some(&desc), at);
-                if let Some(twin) = twin {
-                    device.CreateConstantBufferView(Some(&desc), twin);
-                }
+            let driver = crate::census::driver(crate::census::Call::View, 1 + u64::from(twin.is_some()));
+            // (Slots of our heap; the range lies in the host copy.)
+            super::viewmap::cbv(&desc, at);
+            if let Some(twin) = twin {
+                super::viewmap::cbv(&desc, twin);
             }
+            drop(driver);
             Some(Some(shadow.buffer.clone()))
         }
         View::Shader(resource, desc) => {
@@ -8349,8 +8372,10 @@ fn make_twinned(
                 && crate::hwrt::active()
             {
                 let (host_va, kept) = crate::hwrt::tlas_for_descriptor(console_va)?;
+                let driver = crate::census::driver(crate::census::Call::View, 1);
                 // SAFETY: a slot of our heap and a live host structure.
                 unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&tlas_srv(host_va)), at) };
+                drop(driver);
                 return Some(Some(kept));
             }
             if let Some(copy) = crate::resource::host_copy(resource) {
@@ -8416,14 +8441,10 @@ fn make_twinned(
                     let levels = u32::from(unsafe { texture.GetDesc() }.MipLevels);
                     from_base(desc, copy.base, levels);
                 }
-                // SAFETY: a live texture and a slot of our heap.
-                unsafe {
-                    device.CreateShaderResourceView(
-                        texture,
-                        desc.as_ref().map(std::ptr::from_ref),
-                        at,
-                    )
-                };
+                let driver = crate::census::driver(crate::census::Call::View, 1);
+                // (A live texture and a slot of our heap.)
+                super::viewmap::srv(Some(texture), desc.as_ref(), at);
+                drop(driver);
                 Some(Some(texture.clone()))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
@@ -8477,15 +8498,10 @@ fn make_twinned(
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
             }
-            // SAFETY: a live texture and a slot of our heap.
-            unsafe {
-                device.CreateUnorderedAccessView(
-                    texture,
-                    None::<&ID3D12Resource>,
-                    desc.as_ref().map(std::ptr::from_ref),
-                    at,
-                )
-            };
+            let driver = crate::census::driver(crate::census::Call::View, 1);
+            // (A live texture and a slot of our heap.)
+            super::viewmap::uav(Some(texture), desc.as_ref(), at);
+            drop(driver);
             Some(Some(texture.clone()))
         }
         View::Sampler(words) => {
@@ -8495,14 +8511,18 @@ fn make_twinned(
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
+            let driver = crate::census::driver(crate::census::Call::Sampler, 1);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
+            drop(driver);
             Some(None)
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console(words, crate::sampler::aniso_point_mip(device));
+            let driver = crate::census::driver(crate::census::Call::Sampler, 1);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
+            drop(driver);
             Some(None)
         }
         View::Placed(unordered, resource, desc) => {
@@ -9269,6 +9289,7 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         }
         View::Constant(..) => {
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+            let _driver = crate::census::driver(crate::census::Call::View, 1);
             // SAFETY: a slot of our heap; a zero location makes a null view.
             return unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
         }
@@ -9283,6 +9304,7 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     } else {
         null_uav_desc(dimension)
     };
+    let driver = crate::census::driver(crate::census::Call::View, 1);
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
         host.device.CreateUnorderedAccessView(
@@ -9292,6 +9314,7 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             at,
         )
     };
+    drop(driver);
 }
 
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
@@ -9350,11 +9373,13 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             },
         },
     };
+    let driver = crate::census::driver(crate::census::Call::View, 1);
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
         host.device
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
+    drop(driver);
 }
 
 /// A texture view that reads zeros with the dimension (and mip and array
@@ -9377,11 +9402,13 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let mut desc = srv_desc(&w);
     desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    let driver = crate::census::driver(crate::census::Call::View, 1);
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
         host.device
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
+    drop(driver);
 }
 
 /// A view that reads zeros, for slots whose view the host cannot make.
@@ -9401,11 +9428,13 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             },
         },
     };
+    let driver = crate::census::driver(crate::census::Call::View, 1);
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
         host.device
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
+    drop(driver);
 }
 
 #[cfg(test)]

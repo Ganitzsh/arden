@@ -774,7 +774,12 @@ fn translate_programs(
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    match emit::emit(container, &p, &program, &s, &i, &r) {
+                    // (as the runtime: `ARDEN_WAVE_BRANCHES`' form first, where asked for)
+                    let made = match emit::emit_wave_branches(container, bytes, &p, &program, &s) {
+                        Some(shader) => Ok(shader),
+                        None => emit::emit(container, &p, &program, &s, &i, &r),
+                    };
+                    match made {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
                             // `ARDEN_EMIT_OUT=<dir>`: each emitted shader's DXIL, to read with `dxc -dumpbin`

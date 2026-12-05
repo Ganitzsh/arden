@@ -235,9 +235,30 @@ pub(crate) fn place_process() {
 /// (and never with `ARDEN_SUBMIT_CORE=0`): on that laptop, median fps 19.0 with it against 19.6
 /// without (one run each, inside the run-to-run noise of about 1.5 fps), 20.2-20.5 with it and
 /// `ARDEN_WAIT_SPIN=500`; not shown to help yet.
+///
+/// `ARDEN_SUBMIT_CORE_ALONE=send` also puts the sending thread (`arden-send`) on that core's second
+/// logical processor. With `ARDEN_AB` the switch goes on and off in a run, with the arm still taken
+/// from the variable (`1` if it has none) ([`place_alone`]).
+///
+/// Why `send` and the A/B: with the title's pools past its eight cores spread over every core's
+/// second processor (`ARDEN_TITLE_POOL_SPREAD`), the frame gained a little, and with them spread
+/// over all sixteen it lost (the drive, 2026-12-04): the submitting thread worked 27.0 ms a frame
+/// against 32.7, the sending one 5.3 against 8.4. The pools need processors; these two threads,
+/// which the frame also waits for, must not be the ones that give them up.
+///
+/// MEASURED AND NOT A GAIN on a Ryzen 7 7800X3D (the drive, 2026-12-04, `ARDEN_AB` with 60 s
+/// phases, 5 a side, `=send` flipped together with `ARDEN_TITLE_POOL_SPREAD=seconds`; every flip
+/// placed): frame time per draw 4.58 us against 4.78 (+4.4 %), frames over 50 ms 276 against 319
+/// a minute. The submitting thread held (27.3 against 28.0 ms a frame). The sending thread, beside
+/// it on its core's second processor, worked 5.9 against 7.4 ms. List translation, which lost the
+/// core's two processors, took 135 against 149 ms a frame.
 fn carve_submit_core_alone() {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask, SetProcessDefaultCpuSets};
-    if submit_core_mode() == SubmitCore::Off || std::env::var_os("ARDEN_SUBMIT_CORE_ALONE").is_none_or(|v| v != "1") {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    let named = crate::ab::bit("ARDEN_SUBMIT_CORE_ALONE").is_some();
+    #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
+    let named = false;
+    if submit_core_mode() == SubmitCore::Off || (!named && alone_arm().is_none()) {
         return;
     }
     let sets = cpu_sets();
@@ -246,16 +267,10 @@ fn carve_submit_core_alone() {
     if !fast_of(&classes).is_empty() {
         return;
     }
-    let mut cores: Vec<u8> = sets.iter().map(|s| s.3).collect();
-    cores.sort_unstable();
-    cores.dedup();
-    if cores.len() < 6 || sets.len() < cores.len() * 2 {
-        tracing::info!(cores = cores.len(), logical = sets.len(), "no core kept for the submitting thread: fewer than six cores, or no SMT");
+    let Some(kept) = alone_core(&sets) else {
+        tracing::info!(logical = sets.len(), "no core kept for the submitting thread: fewer than six cores, or no SMT");
         return;
-    }
-    let core = *cores.last().expect("six cores or more");
-    let Some(&(id, ..)) = sets.iter().filter(|s| s.3 == core).min_by_key(|s| s.2) else { return };
-    let others: Vec<u32> = sets.iter().filter(|s| s.3 != core).map(|s| s.0).collect();
+    };
     let every = sets.iter().fold(0usize, |m, s| m | 1 << s.2);
     let (mut ours, mut all) = (0usize, 0usize);
     // SAFETY: this process's own masks.
@@ -263,18 +278,131 @@ fn carve_submit_core_alone() {
         tracing::warn!(mask = %format!("{ours:#x}"), "the process was started with an affinity mask: no core kept for the submitting thread");
         return;
     }
-    // SAFETY: our own process and a list of the system's own set ids.
-    if unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), others.as_ptr(), others.len() as u32) } == 0 {
-        tracing::warn!(error = %std::io::Error::last_os_error(), "no core kept for the submitting thread: the process's sets were refused");
-        return;
+    let _ = PROCESS_SETS.set(kept.2.clone());
+    let _ = ALONE_CORE.set(kept);
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    if named {
+        crate::ab::on_change(|switch, _| {
+            if switch.split('&').any(|s| s == "ARDEN_SUBMIT_CORE_ALONE") {
+                place_alone();
+            }
+        });
     }
-    let _ = PROCESS_SETS.set(others);
-    SUBMIT_SET.store(id, std::sync::atomic::Ordering::Release);
-    SUBMIT_ALONE.store(true, std::sync::atomic::Ordering::Release);
-    tracing::info!(core, set = id, "a physical core kept for the submitting thread alone, every other thread off it (ARDEN_SUBMIT_CORE_ALONE=1)");
+    place_alone();
 }
 
-/// Whether [`carve_submit_core_alone`] kept a core for the submitting thread.
+/// The arms of `ARDEN_SUBMIT_CORE_ALONE` ([`carve_submit_core_alone`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Alone {
+    /// The submitting thread alone on the core (`1`).
+    Submit,
+    /// And the sending thread on its second logical processor (`send`).
+    SubmitAndSend,
+}
+
+/// `ARDEN_SUBMIT_CORE_ALONE` now: the variable's arm, on and off by `ARDEN_AB` if it names it.
+fn alone_arm() -> Option<Alone> {
+    static ARM: std::sync::OnceLock<Option<Alone>> = std::sync::OnceLock::new();
+    let arm = *ARM.get_or_init(|| match std::env::var("ARDEN_SUBMIT_CORE_ALONE").ok().as_deref().map(str::trim) {
+        Some("1") => Some(Alone::Submit),
+        Some("send") => Some(Alone::SubmitAndSend),
+        _ => None,
+    });
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    if let Some(on) = crate::ab::pick("ARDEN_SUBMIT_CORE_ALONE") {
+        return on.then_some(arm.unwrap_or(Alone::Submit));
+    }
+    arm
+}
+
+/// The core [`carve_submit_core_alone`] keeps, from `(set id, class, logical processor, core)`:
+/// the last (core 0 takes most interrupts), if there are six cores or more with two logical
+/// processors each. Its first logical processor's set id, its second's, and every other set id.
+fn alone_core(sets: &[(u32, u8, u8, u8)]) -> Option<(u32, u32, Vec<u32>)> {
+    let mut cores: Vec<u8> = sets.iter().map(|s| s.3).collect();
+    cores.sort_unstable();
+    cores.dedup();
+    if cores.len() < 6 || sets.len() < cores.len() * 2 {
+        return None;
+    }
+    let core = *cores.last()?;
+    let mut its: Vec<&(u32, u8, u8, u8)> = sets.iter().filter(|s| s.3 == core).collect();
+    its.sort_by_key(|s| s.2);
+    let (first, second) = (its.first()?.0, its.get(1)?.0);
+    Some((first, second, sets.iter().filter(|s| s.3 != core).map(|s| s.0).collect()))
+}
+
+/// [`alone_core`] on this PC, once [`carve_submit_core_alone`] found one.
+static ALONE_CORE: std::sync::OnceLock<(u32, u32, Vec<u32>)> = std::sync::OnceLock::new();
+/// Our handles of the submitting and the sending thread, for placing them from another thread.
+static SUBMIT_THREAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SEND_THREAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A handle of ours to the calling thread, kept for the run.
+fn own_handle() -> usize {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+    let mut kept = std::ptr::null_mut();
+    // SAFETY: a real handle for this thread's pseudo handle, in our own process.
+    let ok = unsafe { DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &mut kept, 0, 0, DUPLICATE_SAME_ACCESS) };
+    if ok == 0 { 0 } else { kept as usize }
+}
+
+/// The kept core given or taken back as [`alone_arm`] has it now: the process's default sets
+/// (every other thread off the core, or all of them again), the submitting thread's set and
+/// priority, and the sending thread's set. Logged at each change.
+fn place_alone() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessDefaultCpuSets};
+    let Some((first, second, others)) = ALONE_CORE.get() else {
+        return;
+    };
+    let arm = alone_arm();
+    let (ids, count) = if arm.is_some() { (others.as_ptr(), others.len() as u32) } else { (std::ptr::null(), 0) };
+    // SAFETY: our own process; a list of the system's own set ids, or none to clear it.
+    let process = unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), ids, count) } != 0;
+    SUBMIT_ALONE.store(arm.is_some(), std::sync::atomic::Ordering::Release);
+    let submit = place_thread(&SUBMIT_THREAD, arm.map(|_| *first), Some(submit_priority()));
+    let send = place_thread(&SEND_THREAD, (arm == Some(Alone::SubmitAndSend)).then_some(*second), None);
+    tracing::info!(
+        arm = ?arm,
+        process,
+        submit,
+        send,
+        first,
+        second,
+        others = others.len(),
+        "the submitting thread's core (ARDEN_SUBMIT_CORE_ALONE)"
+    );
+}
+
+/// `set` (or none) and `priority` (if one) for the thread whose handle `of` holds; false if it
+/// has none yet or the system refused.
+fn place_thread(of: &std::sync::atomic::AtomicUsize, set: Option<u32>, priority: Option<i32>) -> bool {
+    use windows_sys::Win32::System::Threading::{SetThreadPriority, SetThreadSelectedCpuSets};
+    let thread = of.load(std::sync::atomic::Ordering::Acquire);
+    if thread == 0 {
+        return false;
+    }
+    let ids = set.map(|id| [id]);
+    let (ptr, count) = ids.as_ref().map_or((std::ptr::null(), 0), |ids| (ids.as_ptr(), 1));
+    // SAFETY: our handle of one of our own threads, kept for the run; a system set id or none.
+    let mut ok = unsafe { SetThreadSelectedCpuSets(thread as _, ptr, count) } != 0;
+    if let Some(priority) = priority {
+        // SAFETY: as above.
+        ok &= unsafe { SetThreadPriority(thread as _, priority) } != 0;
+    }
+    ok
+}
+
+/// The sending thread (`arden-send`), at its start: kept to be placed by [`place_alone`].
+pub(crate) fn keep_send_thread() {
+    SEND_THREAD.store(own_handle(), std::sync::atomic::Ordering::Release);
+    if let Some((_, second, _)) = ALONE_CORE.get() {
+        place_thread(&SEND_THREAD, (alone_arm() == Some(Alone::SubmitAndSend)).then_some(*second), None);
+    }
+}
+
+/// Whether [`carve_submit_core_alone`] keeps a core for the submitting thread now.
 static SUBMIT_ALONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The runtime's "D3D Background Thread"s (shaders compiled again, for minutes after pipelines are
@@ -406,28 +534,37 @@ fn stage() -> u32 {
     *STAGE.get_or_init(|| std::env::var("ARDEN_FAST_CORES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
 }
 
+/// The submitting thread's priority: `ARDEN_SUBMIT_PRIORITY` if given, else highest on a core of
+/// its own ([`place_process`], [`carve_submit_core_alone`] while on), else above normal.
+fn submit_priority() -> i32 {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST};
+    match std::env::var("ARDEN_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
+        Some(p) => p.clamp(-2, 2),
+        None if PLACED.load(std::sync::atomic::Ordering::Acquire) || SUBMIT_ALONE.load(std::sync::atomic::Ordering::Acquire) => {
+            THREAD_PRIORITY_HIGHEST
+        }
+        None => THREAD_PRIORITY_ABOVE_NORMAL,
+    }
+}
+
 /// Places the single submitting thread (`arden-submit`): on a dual-CCD V-Cache processor
 /// with [`SubmitCore::VcacheCore`] / [`SubmitCore::OtherCore`], gives it its own dedicated
 /// physical core (no SMT sibling contention) and `THREAD_PRIORITY_HIGHEST` (unless
 /// `ARDEN_SUBMIT_PRIORITY` overrides it).
 pub(crate) fn keep_submit_core(what: &str) {
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets, THREAD_PRIORITY_ABOVE_NORMAL,
-        THREAD_PRIORITY_HIGHEST,
-    };
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets};
     keep_on_fast_cores(what);
-    let prio = match std::env::var("ARDEN_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
-        Some(p) => p.clamp(-2, 2),
-        None => {
-            if PLACED.load(std::sync::atomic::Ordering::Acquire) || SUBMIT_ALONE.load(std::sync::atomic::Ordering::Acquire) {
-                THREAD_PRIORITY_HIGHEST
-            } else {
-                THREAD_PRIORITY_ABOVE_NORMAL
-            }
-        }
-    };
+    let prio = submit_priority();
     // SAFETY: our own thread.
     unsafe { SetThreadPriority(GetCurrentThread(), prio) };
+    SUBMIT_THREAD.store(own_handle(), std::sync::atomic::Ordering::Release);
+    if let Some((first, _, _)) = ALONE_CORE.get() {
+        // (`ARDEN_SUBMIT_CORE_ALONE`: its core, given or not as the switch is now.)
+        let set = alone_arm().map(|_| *first);
+        let placed = place_thread(&SUBMIT_THREAD, set, Some(submit_priority()));
+        tracing::info!(what, set = set.unwrap_or(0), placed, "the submitting thread (ARDEN_SUBMIT_CORE_ALONE)");
+        return;
+    }
     let id = SUBMIT_SET.load(std::sync::atomic::Ordering::Acquire);
     if id != 0 {
         let ids = [id];
@@ -898,6 +1035,27 @@ mod tests {
         let big = big_cache_of(&sets, &last_level_caches());
         assert!(big.len() < sets.len().max(1) && big.iter().all(|id| sets.iter().any(|s| s.0 == *id)));
         println!("{} logical processors, {} under the larger cache, halves: {}", sets.len(), big.len(), halves().is_some());
+    }
+
+    /// `ARDEN_SUBMIT_CORE_ALONE` keeps the last core of six or more with SMT: its first and second
+    /// logical processors by number, and every set of the other cores; none with too few cores or
+    /// no SMT.
+    #[test]
+    fn the_submitting_threads_core_is_the_last_one_with_its_two_processors() {
+        // A Ryzen 7 7800X3D: 8 cores, a core's two processors numbered one after the other.
+        let ryzen: Vec<(u32, u8, u8, u8)> = (0..16u8).map(|i| (256 + u32::from(i), 0, i, i / 2)).collect();
+        let (first, second, others) = alone_core(&ryzen).unwrap();
+        assert_eq!((first, second), (256 + 14, 256 + 15));
+        assert_eq!(others, (256..256 + 14).collect::<Vec<u32>>());
+        // A core's two processors numbered apart (the second of core 7 is 15, its first 7).
+        let apart: Vec<(u32, u8, u8, u8)> = (0..16u8).map(|i| (100 + u32::from(i), 0, i, i % 8)).collect();
+        let (first, second, others) = alone_core(&apart).unwrap();
+        assert_eq!((first, second), (107, 115));
+        assert_eq!(others.len(), 14);
+        let no_smt: Vec<(u32, u8, u8, u8)> = (0..8u8).map(|i| (u32::from(i), 0, i, i)).collect();
+        assert_eq!(alone_core(&no_smt), None);
+        let four: Vec<(u32, u8, u8, u8)> = (0..8u8).map(|i| (u32::from(i), 0, i, i / 2)).collect();
+        assert_eq!(alone_core(&four), None);
     }
 
     /// With `ARDEN_TEST_PLACE=1`, for the cost tests after it in one process (`--include-ignored

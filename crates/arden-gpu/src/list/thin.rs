@@ -319,6 +319,10 @@ struct Inner {
     /// Microseconds of translation so far.
     #[cfg(feature = "diagnostics")]
     us: u64,
+    /// Nanoseconds of each call translated so far, in order
+    /// (`ARDEN_THIN_REPEAT`).
+    #[cfg(feature = "diagnostics")]
+    times: Vec<u32>,
 }
 
 impl Recording {
@@ -407,7 +411,9 @@ impl Recording {
         STATS[1].fetch_add(us, Relaxed);
         #[cfg(feature = "diagnostics")]
         if repeat::on() {
-            held(&self.inner).us += us;
+            let mut inner = held(&self.inner);
+            inner.us += us;
+            repeat::Timed::take_into(&mut inner.times);
         }
         closed
     }
@@ -428,12 +434,14 @@ impl Recording {
             crate::timeline::point("recording closed", std::ptr::from_ref(self) as u64);
             #[cfg(feature = "diagnostics")]
             let us = std::mem::take(&mut inner.us);
+            #[cfg(feature = "diagnostics")]
+            let times = std::mem::take(&mut inner.times);
             self.done.store(true, Release);
             self.moved.notify_all();
             drop(inner);
             #[cfg(feature = "diagnostics")]
             if repeat::on() {
-                repeat::closed(&kept, us);
+                repeat::closed(&kept, us, &times);
             }
             give_back(kept);
             STATS[2].fetch_add(1, Relaxed);
@@ -1132,7 +1140,11 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     });
     let batch_roots = root_runs();
     let mut saved = 0;
+    #[cfg(feature = "diagnostics")]
+    let mut timed = repeat::Timed::new();
     while i < stream.len() {
+        #[cfg(feature = "diagnostics")]
+        timed.step(calls);
         let start = i;
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -1260,6 +1272,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             _ => {}
         }
     }
+    #[cfg(feature = "diagnostics")]
+    timed.step(calls);
     if saved != 0 {
         ROOT_LOCKS_SAVED.fetch_add(saved, Relaxed);
     }
@@ -1344,24 +1358,115 @@ const MINE: [(usize, *const ()); 55] = [
 ];
 
 /// `ARDEN_THIN_REPEAT=1`: counts what of each translated list came one to
-/// three frames before word for word (an upload's block left out): whole
-/// lists, lists of the same calls with other words, single calls, and draws
-/// with the calls since the draw before. What translating a list once and
-/// running it again could save. Off by default; it only counts.
+/// three frames before word for word (an upload's block, and work handed to
+/// `external`, left out): whole lists, lists of the same calls with other
+/// words, single calls, draws with the calls since the draw before, and a
+/// list's beginnings up to each draw. With each, the translation time it
+/// holds: every call is timed ([`Timed`]). Off by default; it only counts.
+///
+/// Why: translating lists is about 2.65 processors on the drive (the lists
+/// census, 2026-12-04), the one processor lever left of that size. A cache of
+/// translated pieces could take only what repeats, and of that only a
+/// beginning repeated up to a draw is translated from the same state; a
+/// draw's own calls again may find another pipeline or tables left by the
+/// calls before. Word for word is still the upper bound: what the tables
+/// name in the heaps and what upload memory holds are read when translating,
+/// and may have changed under the same words.
+///
+/// Measured (2026-12-05, build lrepeat1, the drive, play's switches, 314 lines
+/// of 10 s; medians): 157 ms of translation timed a frame, of it
+/// - in a list's beginning again up to a draw: 0.0 % (p90 0.3), 1 draw of
+///   12,200 a frame;
+/// - in whole lists again: 0.4 %, 18 of 206 lists, none with a draw;
+/// - in draws again with the calls in front: 0.7 % (p90 1.5), 4 % of draws;
+/// - in single calls again: 24 %; a draw's own words come again for 22 % of
+///   draws (its offsets and counts move every frame).
+///
+/// The title also writes about 46,800 view slots a frame, so even words the
+/// same would often name records written since. In the menus the same count
+/// finds 80-100 % of draws again. The drive's lists are new every frame:
+/// nothing there for a cache of translated lists, and that line is closed.
 #[cfg(feature = "diagnostics")]
 mod repeat {
     use super::*;
+    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::sync::LazyLock;
+    use std::time::Instant;
 
     pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("ARDEN_THIN_REPEAT").is_some_and(|v| v == "1"))
     }
 
-    /// Lists, again, their us; same calls again; calls, again; indirect, again;
-    /// draws, again; draws with their state again, the calls of those.
-    static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+    thread_local! {
+        /// The calls this thread translated and has not handed in yet.
+        static TIMES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Times the steps of a stream being translated, into this thread's
+    /// [`TIMES`], a number per call: a step's time goes to its first call and
+    /// 0 to the others (a run of root setters is several calls in one step).
+    pub(super) struct Timed {
+        on: bool,
+        last: Option<(Instant, u64)>,
+    }
+
+    impl Timed {
+        pub(super) fn new() -> Self {
+            Timed { on: on(), last: None }
+        }
+
+        /// A step begins (or the stream ends) with `calls` calls before it.
+        pub(super) fn step(&mut self, calls: u64) {
+            if !self.on {
+                return;
+            }
+            let now = Instant::now();
+            let done = self.last.map(|(then, before)| (then, calls.saturating_sub(before) as usize));
+            if let Some((then, n)) = done
+                && n > 0
+            {
+                let ns = (now - then).as_nanos().min(u128::from(u32::MAX)) as u32;
+                TIMES.with_borrow_mut(|t| {
+                    t.push(ns);
+                    t.extend(std::iter::repeat_n(0, n - 1));
+                });
+            }
+            self.last = Some((now, calls));
+        }
+
+        /// Moves what this thread timed to the end of `times`.
+        pub(super) fn take_into(times: &mut Vec<u32>) {
+            TIMES.with_borrow_mut(|t| times.append(t));
+        }
+    }
+
+    /// What `line` gives, summed until it does.
+    mod at {
+        pub(super) const LISTS: usize = 0;
+        pub(super) const LISTS_AGAIN: usize = 1;
+        pub(super) const LISTS_AGAIN_US: usize = 2;
+        pub(super) const SHAPES_AGAIN: usize = 3;
+        pub(super) const CALLS: usize = 4;
+        pub(super) const CALLS_AGAIN: usize = 5;
+        pub(super) const INDIRECT: usize = 6;
+        pub(super) const INDIRECT_AGAIN: usize = 7;
+        pub(super) const DRAWS: usize = 8;
+        pub(super) const DRAWS_AGAIN: usize = 9;
+        pub(super) const GROUPS_AGAIN: usize = 10;
+        pub(super) const GROUPS_AGAIN_CALLS: usize = 11;
+        pub(super) const NS: usize = 12;
+        pub(super) const LISTS_AGAIN_NS: usize = 13;
+        pub(super) const CALLS_AGAIN_NS: usize = 14;
+        pub(super) const GROUPS_AGAIN_NS: usize = 15;
+        pub(super) const BEGINNINGS_AGAIN: usize = 16;
+        pub(super) const BEGINNINGS_AGAIN_NS: usize = 17;
+        pub(super) const UNTIMED: usize = 18;
+        pub(super) const EXTERNALS: usize = 19;
+        pub(super) const COUNT: usize = 20;
+    }
+    static COUNTS: [AtomicU64; at::COUNT] = [const { AtomicU64::new(0) }; at::COUNT];
 
     /// Hash to the frame it was last seen in.
     #[derive(Default)]
@@ -1371,6 +1476,7 @@ mod repeat {
         shapes: HashMap<u64, u64>,
         calls: HashMap<u64, u64>,
         groups: HashMap<u64, u64>,
+        beginnings: HashMap<u64, u64>,
     }
     static SEEN: LazyLock<Mutex<Seen>> = LazyLock::new(Mutex::default);
 
@@ -1390,11 +1496,25 @@ mod repeat {
             .any(|p| p as u64 == op)
     }
 
-    /// A list closed after `us` microseconds of translation; `kept` its words.
-    pub(super) fn closed(kept: &[Vec<u64>], us: u64) {
-        let (mut list, mut shape, mut group, mut in_group) = (0u64, 0u64, 0u64, 0u64);
-        let mut calls: Vec<(u64, u64)> = Vec::new();
-        let mut groups: Vec<(u64, u64)> = Vec::new();
+    /// A list's calls by hash, and its draws: what `closed` compares.
+    #[derive(Default)]
+    struct Parsed {
+        list: u64,
+        shape: u64,
+        /// (hash, op, ns).
+        calls: Vec<(u64, u64, u64)>,
+        /// The calls since the draw before, with it: (hash, calls, ns).
+        groups: Vec<(u64, u64, u64)>,
+        /// The list up to each draw: (hash, ns from its beginning).
+        beginnings: Vec<(u64, u64)>,
+        ns: u64,
+        untimed: u64,
+        externals: u64,
+    }
+
+    fn parse(kept: &[Vec<u64>], times: &[u32]) -> Parsed {
+        let mut p = Parsed::default();
+        let (mut group, mut in_group, mut group_ns, mut k) = (0u64, 0u64, 0u64, 0usize);
         for stream in kept {
             let mut i = 0;
             while i < stream.len() {
@@ -1402,54 +1522,88 @@ mod repeat {
                 let (op, len) = (head & 0xffff, (head >> 16) as usize);
                 let w = &stream[i + 1..i + 1 + len];
                 i += 1 + len;
+                let ns = times.get(k).map_or(0, |&t| u64::from(t));
+                k += 1;
+                p.ns += ns;
+                group_ns += ns;
+                // Their words are a box's address, new each time.
                 if op == UPLOAD {
                     continue;
                 }
+                if op == EXTERNAL {
+                    p.externals += 1;
+                    continue;
+                }
                 let call = w.iter().fold(mix(0, head), |h, &x| mix(h, x));
-                list = mix(list, call);
-                shape = mix(shape, op);
+                p.list = mix(p.list, call);
+                p.shape = mix(p.shape, op);
                 group = mix(group, call);
                 in_group += 1;
-                calls.push((call, op));
+                p.calls.push((call, op, ns));
                 if is_draw(op) {
-                    groups.push((group, in_group));
-                    (group, in_group) = (0, 0);
+                    p.groups.push((group, in_group, group_ns));
+                    p.beginnings.push((p.list, p.ns));
+                    (group, in_group, group_ns) = (0, 0, 0);
                 }
             }
         }
+        p.untimed = (k as u64).abs_diff(times.len() as u64);
+        p
+    }
+
+    /// A list closed after `us` microseconds of translation; `kept` its words,
+    /// `times` the nanoseconds of each of its calls.
+    pub(super) fn closed(kept: &[Vec<u64>], us: u64, times: &[u32]) {
+        let p = parse(kept, times);
         let now = crate::queue::presented();
         let mut seen = held(&SEEN);
         let s = &mut *seen;
         if s.frame != now {
             s.frame = now;
-            for m in [&mut s.lists, &mut s.shapes, &mut s.calls, &mut s.groups] {
+            for m in [&mut s.lists, &mut s.shapes, &mut s.calls, &mut s.groups, &mut s.beginnings] {
                 m.retain(|_, f| *f + 3 >= now);
             }
         }
-        let mut c = [0u64; 12];
-        c[0] = 1;
-        if again(&mut s.lists, list, now) {
-            c[1] = 1;
-            c[2] = us;
+        let mut c = [0u64; at::COUNT];
+        c[at::LISTS] = 1;
+        c[at::NS] = p.ns;
+        c[at::UNTIMED] = p.untimed;
+        c[at::EXTERNALS] = p.externals;
+        if again(&mut s.lists, p.list, now) {
+            c[at::LISTS_AGAIN] = 1;
+            c[at::LISTS_AGAIN_US] = us;
+            c[at::LISTS_AGAIN_NS] = p.ns;
         }
-        c[3] = again(&mut s.shapes, shape, now) as u64;
-        for &(h, op) in &calls {
-            let a = again(&mut s.calls, h, now) as u64;
-            c[4] += 1;
-            c[5] += a;
+        c[at::SHAPES_AGAIN] = again(&mut s.shapes, p.shape, now) as u64;
+        for &(h, op, ns) in &p.calls {
+            let a = again(&mut s.calls, h, now);
+            c[at::CALLS] += 1;
+            c[at::CALLS_AGAIN] += a as u64;
+            c[at::CALLS_AGAIN_NS] += if a { ns } else { 0 };
             if op == Plain::EXECUTE_INDIRECT as u64 {
-                c[6] += 1;
-                c[7] += a;
+                c[at::INDIRECT] += 1;
+                c[at::INDIRECT_AGAIN] += a as u64;
             }
             if is_draw(op) {
-                c[8] += 1;
-                c[9] += a;
+                c[at::DRAWS] += 1;
+                c[at::DRAWS_AGAIN] += a as u64;
             }
         }
-        for &(h, n) in &groups {
+        for &(h, n, ns) in &p.groups {
             if again(&mut s.groups, h, now) {
-                c[10] += 1;
-                c[11] += n;
+                c[at::GROUPS_AGAIN] += 1;
+                c[at::GROUPS_AGAIN_CALLS] += n;
+                c[at::GROUPS_AGAIN_NS] += ns;
+            }
+        }
+        // A beginning again holds the beginnings before it; each adds what
+        // it has past the last one counted.
+        let mut counted = 0;
+        for &(h, ns) in &p.beginnings {
+            if again(&mut s.beginnings, h, now) {
+                c[at::BEGINNINGS_AGAIN] += 1;
+                c[at::BEGINNINGS_AGAIN_NS] += ns.saturating_sub(counted);
+                counted = counted.max(ns);
             }
         }
         drop(seen);
@@ -1460,21 +1614,69 @@ mod repeat {
 
     pub(super) fn line(frames: f64) {
         let c: Vec<f64> = COUNTS.iter().map(|c| c.swap(0, Relaxed) as f64 / frames).collect();
+        let ms = |i: usize| c[i] / 1e6;
         tracing::info!(
             "translated lists word for word as one to three frames before, per frame (ARDEN_THIN_REPEAT): lists {:.1} of {:.1} ({:.1} ms of translation), same calls {:.1}; calls {:.0} of {:.0}, indirect {:.0} of {:.0}, draws {:.0} of {:.0}; draws with the calls in front {:.0} ({:.0} calls)",
-            c[1],
-            c[0],
-            c[2] / 1000.0,
-            c[3],
-            c[5],
-            c[4],
-            c[7],
-            c[6],
-            c[9],
-            c[8],
-            c[10],
-            c[11]
+            c[at::LISTS_AGAIN],
+            c[at::LISTS],
+            c[at::LISTS_AGAIN_US] / 1000.0,
+            c[at::SHAPES_AGAIN],
+            c[at::CALLS_AGAIN],
+            c[at::CALLS],
+            c[at::INDIRECT_AGAIN],
+            c[at::INDIRECT],
+            c[at::DRAWS_AGAIN],
+            c[at::DRAWS],
+            c[at::GROUPS_AGAIN],
+            c[at::GROUPS_AGAIN_CALLS]
         );
+        tracing::info!(
+            "translation timed call by call, per frame (ARDEN_THIN_REPEAT): {:.1} ms; of it in lists again {:.1}, in a list's beginning again up to a draw {:.1} ({:.0} draws), in draws again with the calls in front {:.1}, in calls again {:.1}; work handed to external left out {:.0}, calls not timed {:.0}",
+            ms(at::NS),
+            ms(at::LISTS_AGAIN_NS),
+            ms(at::BEGINNINGS_AGAIN_NS),
+            c[at::BEGINNINGS_AGAIN],
+            ms(at::GROUPS_AGAIN_NS),
+            ms(at::CALLS_AGAIN_NS),
+            c[at::EXTERNALS],
+            c[at::UNTIMED]
+        );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn call(op: u64, args: &[u64]) -> Vec<u64> {
+            let mut words = vec![op | (args.len() as u64) << 16];
+            words.extend_from_slice(args);
+            words
+        }
+
+        #[test]
+        fn each_call_keeps_its_time_and_a_draw_ends_its_group() {
+            let (pipeline, draw) = (Plain::SET_PIPELINE as u64, Plain::DRAW as u64);
+            let stream = [call(pipeline, &[1]), call(UPLOAD, &[9]), call(draw, &[3, 1, 0, 0])].concat();
+            let more = [call(pipeline, &[2]), call(draw, &[3, 1, 0, 0])].concat();
+            let p = parse(&[stream, more], &[10, 1, 20, 30, 40]);
+            assert_eq!((p.ns, p.untimed, p.calls.len()), (101, 0, 4));
+            assert_eq!(p.groups.iter().map(|g| (g.1, g.2)).collect::<Vec<_>>(), [(2, 31), (2, 70)]);
+            assert_eq!(p.beginnings.iter().map(|b| b.1).collect::<Vec<_>>(), [31, 101]);
+            assert_eq!(parse(&[call(draw, &[])], &[]).untimed, 1);
+        }
+
+        #[test]
+        fn a_step_of_several_calls_gives_its_time_to_the_first() {
+            Timed::take_into(&mut Vec::new());
+            let mut timed = Timed { on: true, last: None };
+            for calls in [0, 3, 4] {
+                timed.step(calls);
+            }
+            let mut times = Vec::new();
+            Timed::take_into(&mut times);
+            assert_eq!(times.len(), 4);
+            assert_eq!(times[1..3], [0, 0]);
+        }
     }
 }
 

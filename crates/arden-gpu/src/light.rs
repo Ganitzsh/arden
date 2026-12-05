@@ -236,7 +236,7 @@ pub(crate) fn place_found(list: &HostList, words: [u32; 3]) -> Option<Result<Pla
     if crate::shadow::changes() != changed {
         return None;
     }
-    Some(place_in(list, shadow, address, len))
+    Some(place_in(list, shadow, address, len, Some(words)))
 }
 
 /// Where the bytes buffer view or constant buffer `view` reads lie, their
@@ -259,6 +259,7 @@ pub(crate) fn place(list: &HostList, view: &View, words: Option<[u32; 3]>) -> Re
         if !snapshots()
             && let Some((buffer, first)) = crate::arena_memory::constant(address, u64::from(size))
         {
+            crate::census::count(crate::census::Site::light(words), crate::census::Lies::Arena);
             return within(&buffer, first, u64::from(size), Count::InPlace);
         }
         // In the title's graphics memory the card reads in place (renderer
@@ -272,6 +273,7 @@ pub(crate) fn place(list: &HostList, view: &View, words: Option<[u32; 3]>) -> Re
         {
             // (Nothing is copied for memory in place; the ask keeps the
             // placed buffer for the list.)
+            crate::census::count(crate::census::Site::light(words), crate::census::lies(&shadow, address));
             shadow.read_by_draw();
             shadow.refresh(list, address, u64::from(size));
             return within(&shadow.buffer, shadow.offset(address), u64::from(size).min(shadow.left(address)), Count::InPlace);
@@ -295,6 +297,7 @@ pub(crate) fn place(list: &HostList, view: &View, words: Option<[u32; 3]>) -> Re
                 list.scratch_home(gpu).ok_or(Count::NoRoom)?
             }
         };
+        crate::census::count(crate::census::Site::light(words), crate::census::Lies::Scratch);
         return within(&buffer, first, u64::from(size), Count::Snapshot);
     }
     if crate::descriptor::host::buffer_range(view).is_none() {
@@ -324,7 +327,7 @@ pub(crate) fn place(list: &HostList, view: &View, words: Option<[u32; 3]>) -> Re
             f[found_at(key)] = (key, changed, std::sync::Arc::downgrade(&shadow), address, len);
         });
     }
-    let place = place_in(list, shadow, address, len);
+    let place = place_in(list, shadow, address, len, words);
     #[cfg(feature = "diagnostics")]
     crate::copystat::stage("light.place.refresh", &mut mark);
     place
@@ -333,7 +336,8 @@ pub(crate) fn place(list: &HostList, view: &View, words: Option<[u32; 3]>) -> Re
 /// [`place`] of a buffer view whose bytes, `len` from `address`, lie in
 /// `shadow`: the range asked to be brought up to date when `list` is
 /// submitted.
-fn place_in(list: &HostList, shadow: std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64) -> Result<Place, Count> {
+fn place_in(list: &HostList, shadow: std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64, words: Option<[u32; 3]>) -> Result<Place, Count> {
+    crate::census::count(crate::census::Site::light(words), crate::census::lies(&shadow, address));
     shadow.read_by_draw();
     shadow.refresh(list, address, len);
     let kind = if shadow.in_place() { Count::InPlace } else { Count::Copy };
@@ -361,7 +365,7 @@ fn within(buffer: &ID3D12Resource, first: u64, bytes: u64, kind: Count) -> Resul
 /// first byte on a dword, and the end no further than
 /// `arden_shader::emit::LIGHT_OUTSIDE` (a read is made at the first byte
 /// plus an offset below the bytes, in 32 bits: never there).
-fn fits(first: u64, bytes: u64) -> Option<(u32, u32)> {
+pub(crate) fn fits(first: u64, bytes: u64) -> Option<(u32, u32)> {
     let end = first.checked_add(bytes)?;
     (first.is_multiple_of(4) && end <= u64::from(arden_shader::emit::LIGHT_OUTSIDE)).then_some((first as u32, bytes as u32))
 }

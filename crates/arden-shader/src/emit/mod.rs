@@ -788,10 +788,104 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);
+    if let Ok(lanes) = &st
+        && let Some(shader) = emit_wave_branches(&c, container, &native, &p, lanes)
+    {
+        return Ok(shader);
+    }
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
     emit(&c, &native, &p, &st, &io, &res)
+}
+
+/// The translation of `p` with its per-lane branches on a lane mask taken wave-wide, if
+/// `ARDEN_WAVE_BRANCHES` names the program ([`wave_branches`]) and every stage takes that form;
+/// `lanes` is its per-lane form. `None`: the per-lane translation stands (`ARDEN_WAVE_WHY=1`
+/// says why on stderr).
+pub fn emit_wave_branches(
+    c: &Container,
+    container: &[u8],
+    native: &NativeProgram,
+    p: &ir::Program,
+    lanes: &structure::Structured,
+) -> Option<HostShader> {
+    let wide = wave_branches(container, native, p, lanes)?;
+    let made = resource::track(p, &native.layout, native.stage, Some(&wide))
+        .and_then(|res| io::raise(p, native).map(|io| (res, io)))
+        .and_then(|(res, io)| emit(c, native, p, &wide, &io, &res));
+    match made {
+        Ok(shader) => Some(shader),
+        Err(e) => {
+            if std::env::var_os("ARDEN_WAVE_WHY").is_some() {
+                eprintln!("WAVE-BRANCHES refused: {e}");
+            }
+            None
+        }
+    }
+}
+
+/// `ARDEN_WAVE_BRANCHES`: the compute programs whose 16-hex hash (as a run's log names them) is
+/// in the list, split by commas, take the branches on a lane mask that stay per lane in their
+/// translation as the console does: one decision for the whole wave
+/// ([`structure::structure_wide`]), instead of each lane deciding on its own bit. Only where the
+/// host wave is the console's (not a wave64 program folded onto 32-lane waves), where that is
+/// exact. Unset or empty: none. In the shader cache key.
+///
+/// Why: a program can be uniform almost throughout and still lose its shape on the host. The
+/// screen probes' ray activation pass (49 VGPRs on the console, one dispatch of one wave a
+/// frame, 0.8 to 0.9 ms of the card's frame on the drive) has some 9,900 branches the
+/// translation already finds uniform and 49 it keeps per lane; those 49 enclose a loop body that
+/// hundreds of ways leave for its next step, and the host's compiler, seeing them divergent,
+/// structured the whole of it as a dispatcher of some 260 targets on one selector. On a Radeon
+/// RX 7900 XTX (RGA 2.15, gfx1100, 2026-12-05, play's translation switches) taken wave-wide they
+/// leave no dispatcher (4,658 compares of the selector against a constant before, none after;
+/// 5,884 EXEC-empty skips, 15 after) and 29 % fewer vector instructions (51,833 to 36,661), 28 %
+/// fewer scratch accesses (8,105 to 5,816; scratch 2,528 bytes a lane to 2,224). It stays at
+/// 256 VGPRs, which this does not change.
+///
+/// The same form spends more where the per-lane branches are the program's real divergence: the
+/// light gathers by tile class went from no scratch to 2,256 bytes a lane, and the final gather
+/// from 73 VGPRs to 96 (EXEC kept as a guard past the branch costs more than the branch did).
+/// So there is no "every program" setting: name the programs it was measured on. Making every
+/// lane-mask branch wave-wide, not only the per-lane ones, did not structure the ray activation
+/// (lane conditions too large).
+fn wave_branches(
+    container: &[u8],
+    native: &NativeProgram,
+    p: &ir::Program,
+    lanes: &structure::Structured,
+) -> Option<structure::Structured> {
+    static ASKED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| {
+        std::env::var("ARDEN_WAVE_BRANCHES")
+            .map(|v| v.split(',').map(|h| h.trim().to_lowercase()).filter(|h| !h.is_empty() && h != "0").collect())
+            .unwrap_or_default()
+    });
+    if asked.is_empty() || native.stage != HwStage::Cs || native.wave64 && lower::host_max_wave() == 32 {
+        return None;
+    }
+    let hash = blake3::hash(container).to_hex();
+    if !asked.iter().any(|a| hash.starts_with(a.as_str())) {
+        return None;
+    }
+    let wide = lanes.lane_mask_branches();
+    let why = std::env::var_os("ARDEN_WAVE_WHY").is_some();
+    if why {
+        eprintln!("WAVE-BRANCHES {}: {} per-lane branches on a lane mask taken wave-wide", &hash.as_str()[..16], wide.len());
+    }
+    if wide.is_empty() {
+        return None;
+    }
+    match structure::structure_wide(p, &wide) {
+        Ok(st) => Some(st),
+        Err(e) => {
+            if why {
+                eprintln!("WAVE-BRANCHES not structured ({} branches): {e}", wide.len());
+            }
+            None
+        }
+    }
 }
 
 /// Meet sites the face-relocation compute emitted, or 0 before it is translated.

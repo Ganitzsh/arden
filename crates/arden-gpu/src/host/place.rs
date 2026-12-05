@@ -202,8 +202,10 @@ unsafe fn buffer_barriers(list: &HostList, barriers: &[D3D12_BUFFER_BARRIER]) ->
             pBufferBarriers: barriers.as_ptr(),
         },
     }];
+    let driver = crate::census::driver(crate::census::Call::Barrier, barriers.len() as u64);
     // SAFETY: caller guarantees open list and live buffer resources.
     unsafe { list7.Barrier(&group) };
+    drop(driver);
     NARROW_STATS[0].fetch_add(barriers.len() as u64, Ordering::Relaxed);
     true
 }

@@ -1092,14 +1092,99 @@ fn title_slow_spread() -> bool {
     *ON.get_or_init(|| std::env::var_os("ARDEN_TITLE_SLOW_SPREAD").is_some_and(|v| v == "1"))
 }
 
+/// `ARDEN_TITLE_POOL_SPREAD=all` or `=seconds` (with the `cores` affinity;
+/// off by default, and with `ARDEN_AB` on and off in a run, the arm still
+/// from the variable): a pool of title processors wholly inside its 8-15
+/// (two or more of them) may run on every logical processor (`all`), or on
+/// every core's second one (`seconds`): [`pool_mask`]. The title's 0-7 and
+/// its one thread pinned to 13 alone stay as they are.
+///
+/// Why: in timeline2 (the drive, 2026-12-04, Ryzen 7 7800X3D) five title
+/// workers in the pool 0x1f00 (its 8-12), which `cores` gives the second
+/// processors of cores 0-4 (0x2aa), carried 23-33 ms of each 37-48 ms
+/// frame's chain to the present, and ran only 28-39 % of the time they did
+/// not wait. They were ready, and no processor was given them: from wake to
+/// running took them a median of 0.2-1.1 ms (p90 3-14 ms), where every other
+/// title worker took 6-10 us. They share those five processors with the pool
+/// 0x3f00 and with our threads at the helpers' higher priority, and the title
+/// turns the scheduler's boosts off. The same pool on slow cores was
+/// [`title_slow_spread`]'s finding on a Core Ultra 7 265KF; that switch does
+/// nothing where all cores are alike.
+///
+/// MEASURED AND NOT A GAIN (the drive, 2026-12-04, `ARDEN_AB` with 60 s phases,
+/// 5 a side; frame time per draw, off against on):
+/// - `all`: 4.65 against 4.78 us (+2.8 %), all five on phases slower. Our
+///   submitting thread worked 27.0 against 32.7 ms a frame, the sending one
+///   5.3 against 8.4, list translation 132 against 153 ms a frame.
+/// - `seconds`, two runs: -1.5 % and +1.3 %. The submitting thread paid
+///   1.2-2.1 ms a frame each time.
+/// - `seconds` with `ARDEN_SUBMIT_CORE_ALONE=send` flipped with it: 4.58
+///   against 4.78 us (+4.4 %), 4 of 5 on phases slower. The sending thread
+///   worked 5.9 against 7.4 ms, list translation 135 against 149.
+///
+/// The pool's wait was processor time, and the PC had none to spare: what
+/// the pool gained, our threads lost, and the frame waits for them too.
+/// Kept as a measurement.
+fn title_pool_spread() -> Option<PoolSpread> {
+    if title_affinity() != TitleAffinity::Cores {
+        return None;
+    }
+    static ARM: std::sync::OnceLock<Option<PoolSpread>> = std::sync::OnceLock::new();
+    let arm = *ARM.get_or_init(|| {
+        match std::env::var("ARDEN_TITLE_POOL_SPREAD").ok().as_deref().map(str::trim) {
+            Some("seconds") => Some(PoolSpread::Seconds),
+            Some("all" | "1") => Some(PoolSpread::All),
+            _ => None,
+        }
+    });
+    #[cfg(all(windows, any(feature = "ab", feature = "diagnostics")))]
+    if let Some(on) = arden_gpu::ab_pick("ARDEN_TITLE_POOL_SPREAD") {
+        return on.then_some(arm.unwrap_or(PoolSpread::All));
+    }
+    arm
+}
+
+/// The arms of [`title_pool_spread`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PoolSpread {
+    /// Every logical processor (the title's 0-15).
+    All,
+    /// Every core's second logical processor (the title's 8-15).
+    Seconds,
+}
+
+/// [`title_pool_spread`]: `mask` (the title's numbers) widened to the arm's
+/// processors if it is a pool wholly inside the title's 8-15; `None` if it
+/// is not one.
+fn pool_mask(mask: usize, order: &[u8], arm: PoolSpread) -> Option<usize> {
+    let pool = mask.count_ones() >= 2 && mask & !0xff00 == 0;
+    pool.then(|| remap_mask(if arm == PoolSpread::All { 0xffff } else { 0xff00 }, order))
+}
+
+/// The processors a title thread that asked for `mask` (its numbers) is given
+/// now: [`title_slow_spread`]'s or [`title_pool_spread`]'s if one is on and
+/// the mask is theirs, else `mask` mapped one to one ([`remap_mask`]).
+fn title_mask(mask: usize, order: &[u8], fast: usize) -> usize {
+    if title_slow_spread() {
+        return spread_mask(mask, order, fast);
+    }
+    title_pool_spread()
+        .and_then(|arm| pool_mask(mask, order, arm))
+        .unwrap_or_else(|| remap_mask(mask, order))
+}
+
+/// The switches whose change places the title's threads again.
+#[cfg(all(windows, any(feature = "ab", feature = "diagnostics")))]
+const PLACING: [&str; 2] = ["ARDEN_TITLE_SLOW_SPREAD", "ARDEN_TITLE_POOL_SPREAD"];
+
 /// A/B builds: the title's threads and the processors each asked for (its
-/// own numbers), so that a change of [`title_slow_spread`] while the title
+/// own numbers), so that a change of a [`PLACING`] switch while the title
 /// runs places them again; each thread by its id, with a handle of ours.
 #[cfg(all(windows, any(feature = "ab", feature = "diagnostics")))]
 static ASKED_PROCESSORS: std::sync::Mutex<Vec<(u32, usize, usize)>> = std::sync::Mutex::new(Vec::new());
 
 /// Notes that `thread` asked for `mask` (A/B builds), and hangs the placing
-/// again on the switch's changes once.
+/// again on the switches' changes once.
 #[cfg(all(windows, any(feature = "ab", feature = "diagnostics")))]
 fn note_asked_processors(thread: *mut c_void, mask: usize) {
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
@@ -1127,30 +1212,59 @@ fn note_asked_processors(thread: *mut c_void, mask: usize) {
     }
 }
 
-/// [`note_asked_processors`]: on a change of `ARDEN_TITLE_SLOW_SPREAD`, each
-/// title thread is placed again as the switch now has it.
+/// [`note_asked_processors`]: on a change of a [`PLACING`] switch, each title
+/// thread is placed again as the switches now have it ([`title_mask`]; with
+/// both off, the mask the title is given without them). Each placing is read
+/// back, and each pool given other processors than its own is logged with
+/// its threads.
 #[cfg(all(windows, any(feature = "ab", feature = "diagnostics")))]
-fn place_again(switch: &str, spread: bool) {
+fn place_again(switch: &str, on: bool) {
     use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
-    use windows_sys::Win32::System::Threading::SetThreadGroupAffinity as host_set;
-    if switch != "ARDEN_TITLE_SLOW_SPREAD" {
+    use windows_sys::Win32::System::Threading::{GetThreadGroupAffinity, SetThreadGroupAffinity as host_set};
+    // (`A&B` in `ARDEN_AB` is one entry: its switches change together.)
+    if !switch.split('&').any(|s| PLACING.contains(&s)) {
         return;
     }
     let Some((order, fast)) = fast_first() else {
         return;
     };
     let asked = ASKED_PROCESSORS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut placed = 0;
+    let (mut placed, mut read_back) = (0, 0);
+    let mut widened: Vec<(usize, usize, usize)> = Vec::new();
     for &(_, thread, mask) in asked.iter() {
-        let mapped = if spread { spread_mask(mask, order, fast) } else { remap_mask(mask, order) };
+        let mapped = title_mask(mask, order, fast);
         if mapped == 0 {
             continue;
         }
         let affinity = GROUP_AFFINITY { Mask: mapped, Group: 0, Reserved: [0; 3] };
         // SAFETY: our duplicate of a title thread's handle, and an affinity of ours.
-        placed += usize::from(unsafe { host_set(thread as _, &affinity, std::ptr::null_mut()) } != 0);
+        if unsafe { host_set(thread as _, &affinity, std::ptr::null_mut()) } == 0 {
+            continue;
+        }
+        placed += 1;
+        let mut now = GROUP_AFFINITY { Mask: 0, Group: 0, Reserved: [0; 3] };
+        // SAFETY: as above, and an out value of ours.
+        if unsafe { GetThreadGroupAffinity(thread as _, &mut now) } != 0 && now.Mask == mapped {
+            read_back += 1;
+        }
+        if mapped != remap_mask(mask, order) {
+            match widened.iter_mut().find(|w| w.0 == mask) {
+                Some(w) => w.2 += 1,
+                None => widened.push((mask, mapped, 1)),
+            }
+        }
     }
-    tracing::info!(spread, threads = asked.len(), placed, "the title's threads placed again (ARDEN_TITLE_SLOW_SPREAD)");
+    let pools: Vec<String> = widened.iter().map(|(m, to, n)| format!("{m:#x} -> {to:#x}: {n} threads")).collect();
+    tracing::info!(
+        switch,
+        on,
+        pool_spread = ?title_pool_spread(),
+        threads = asked.len(),
+        placed,
+        read_back,
+        pools = %pools.join(", "),
+        "the title's threads placed again"
+    );
 }
 
 /// [`remap_mask`], except that a pool of title processors (more than one)
@@ -1226,11 +1340,7 @@ pub extern "system" fn SetThreadGroupAffinity(
     if asked.Group == 0
         && let Some((order, fast)) = fast_first()
     {
-        let mapped = if title_slow_spread() {
-            spread_mask(asked.Mask, order, fast)
-        } else {
-            remap_mask(asked.Mask, order)
-        };
+        let mapped = title_mask(asked.Mask, order, fast);
         static SAID: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if said.len() < 64 && !said.contains(&asked.Mask) {
@@ -1688,6 +1798,28 @@ mod tests {
             assert_eq!(spread_mask(mask, &order, 16), mask);
         }
         assert_eq!(spread_mask(1 << 40, &order, 16), 1 << 40);
+    }
+
+    /// With `ARDEN_TITLE_POOL_SPREAD` and the `cores` order of a Ryzen 7
+    /// 7800X3D, the title's pools inside its 8-15 (0x1f00, 0x3f00) run on
+    /// every processor or every core's second; its 0-7, its one thread pinned
+    /// to 13 alone, and masks that reach past 15 or below 8 are not pools.
+    #[test]
+    fn the_titles_pools_past_its_eight_cores_may_run_wider() {
+        let pairs: Vec<(u8, u8, u8)> = (0..16u8).map(|n| (n, 0, n / 2)).collect();
+        let order = order_cores_first(&pairs);
+        // Without the switch: as today.
+        assert_eq!(remap_mask(0x1f00, &order), 0x2aa);
+        assert_eq!(remap_mask(0x3f00, &order), 0xaaa);
+        for arm in [PoolSpread::All, PoolSpread::Seconds] {
+            let to = if arm == PoolSpread::All { 0xffff } else { 0xaaaa };
+            assert_eq!(pool_mask(0x1f00, &order, arm), Some(to));
+            assert_eq!(pool_mask(0x3f00, &order, arm), Some(to));
+            assert_eq!(pool_mask(0x0300, &order, arm), Some(to));
+            for not_a_pool in [0xff, 0x2000, 0x3fff, 0xffff, 0x1_1f00, 0x1100_0000, 0] {
+                assert_eq!(pool_mask(not_a_pool, &order, arm), None, "{not_a_pool:#x}");
+            }
+        }
     }
 
     /// A title image the host loader never saw is found by an address in it.

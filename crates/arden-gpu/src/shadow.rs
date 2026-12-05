@@ -8615,6 +8615,11 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// Whether it is a window of title memory, not a title buffer's.
+    pub(crate) fn is_window(&self) -> bool {
+        self.window
+    }
+
     /// Whether shaders read this copy over the bus, as a copy, and nothing
     /// on the card ever wrote it: no side in the card's memory (not one the
     /// CPU maps there, nor one held page by page), and never declared written
@@ -12601,16 +12606,124 @@ fn found_at(address: u64, len: u64) -> usize {
 
 /// What this thread remembers of an ask, if nothing changed since.
 fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let changed = stamp(address, len);
     let shadow = FOUND.with(|f| {
         let f = f.borrow();
-        let (a, n, at, shadow) = f.get(found_at(address, len))?;
-        ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
+        let Some((a, n, at, shadow)) = f.get(found_at(address, len)) else {
+            memo_count(MemoWay::Miss);
+            return None;
+        };
+        if (*a, *n) != (address, len) {
+            memo_count(MemoWay::Miss);
+            return None;
+        }
+        if *at != changed {
+            memo_count(MemoWay::Stale);
+            return None;
+        }
+        shadow.upgrade()
     })?;
     // Whoever takes the map to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
     std::sync::atomic::fence(Ordering::SeqCst);
-    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+    let good = stamp(address, len) == changed;
+    memo_count(if good { MemoWay::Hit } else { MemoWay::Stale });
+    good.then_some(shadow)
+}
+
+/// What [`found`] counts (diagnostics builds).
+#[derive(Clone, Copy)]
+enum MemoWay {
+    Hit,
+    Stale,
+    Miss,
+}
+
+#[cfg(feature = "diagnostics")]
+fn memo_count(way: MemoWay) {
+    crate::copystat::add(
+        match way {
+            MemoWay::Hit => crate::copystat::C::FindMemoHit,
+            MemoWay::Stale => crate::copystat::C::FindMemoStale,
+            MemoWay::Miss => crate::copystat::C::FindMemoMiss,
+        },
+        1,
+    );
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn memo_count(_: MemoWay) {}
+
+/// `ARDEN_FIND_PAGES=1` (off; `ARDEN_AB` flips it while the title runs): an
+/// answer a thread remembers ([`FOUND`]) holds while the title buffers over
+/// the pages of its ask did not change ([`PAGE_CHANGES`]), not while no
+/// title buffer anywhere changed ([`BUFFERS_CHANGED`]).
+///
+/// Why: every change of the map (a buffer the title makes or lets go, and
+/// each copy made on a buffer's first use) made every thread forget every
+/// answer, so the next ask of each went through the map's lock and its
+/// nodes again. The title makes and lets go of buffers all frame long while
+/// it streams. A remembered answer is the innermost title buffer holding
+/// the ask; only a buffer coming or going over the ask's own pages, or its
+/// copy let go, can make it another, and each of those moves those pages'
+/// counts. A copy made for a buffer changes no answer: an answer is never
+/// a buffer without its copy. From the supervisor's sweep of 2026-12-04
+/// (Eden's buffer cache by 64 KiB pages, `buffer_cache_base.h`); step D2 of
+/// the parent fork's `LISTS-NEXT.md`. Off: as before.
+fn find_pages() -> bool {
+    #[cfg(test)]
+    if FIND_PAGES_HERE.get() {
+        return true;
+    }
+    crate::asked_for!("ARDEN_FIND_PAGES")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`find_pages`] on.
+    static FIND_PAGES_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Counts of changes of the title buffers, by a hash of their 64 KiB pages
+/// ([`find_pages`]): two pages may share a count (an answer then forgotten
+/// for nothing), never a page two counts.
+const PAGE_BUCKETS: usize = 1 << 16;
+static PAGE_CHANGES: [AtomicU64; PAGE_BUCKETS] = [const { AtomicU64::new(0) }; PAGE_BUCKETS];
+/// Pages an ask may cover to go by its pages' counts; a longer one goes by
+/// [`BUFFERS_CHANGED`].
+const ASK_PAGES_MOST: u64 = 16;
+
+fn page_bucket(page: u64) -> usize {
+    (page.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize % PAGE_BUCKETS
+}
+
+/// The title buffers over `[start, end)` change (under [`buffers`]'s lock):
+/// the counts of its pages move.
+fn pages_changed(start: u64, end: u64) {
+    let (first, last) = (start >> 16, (end.max(start + 1) - 1) >> 16);
+    if last - first >= PAGE_BUCKETS as u64 {
+        for count in &PAGE_CHANGES {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+        return;
+    }
+    for page in first..=last {
+        PAGE_CHANGES[page_bucket(page)].fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// What an answer to the ask `[address, address + len)` goes by
+/// ([`found`], [`remember`]): with [`find_pages`] the counts of its pages
+/// (summed; they only grow), else the map's count. The low bit tells them
+/// apart, so that an answer remembered one way is never taken the other.
+fn stamp(address: u64, len: u64) -> u64 {
+    let end = address.saturating_add(len.max(1));
+    let (first, last) = (address >> 16, (end - 1) >> 16);
+    if !find_pages() || last - first >= ASK_PAGES_MOST {
+        return BUFFERS_CHANGED.load(Ordering::SeqCst) << 1;
+    }
+    let sum = (first..=last).fold(0u64, |sum, page| sum.wrapping_add(PAGE_CHANGES[page_bucket(page)].load(Ordering::SeqCst)));
+    sum << 1 | 1
 }
 
 /// Remembers an answer given while `changed` was the count.
@@ -12729,17 +12842,25 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, Buffers> {
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert_with_flags(resource, start, len, true);
+    let mut map = buffers();
+    pages_changed(start, start.saturating_add(len));
+    map.insert_with_flags(resource, start, len, true);
 }
 
 /// A title buffer exists at `start` (`len` bytes) with `ALLOW_UNORDERED_ACCESS` flag metadata (``).
 pub(crate) fn register_with_flags(resource: usize, start: u64, len: u64, allow_uav: bool) {
-    buffers().insert_with_flags(resource, start, len, allow_uav);
+    let mut map = buffers();
+    pages_changed(start, start.saturating_add(len));
+    map.insert_with_flags(resource, start, len, allow_uav);
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(resource, start);
+    let mut map = buffers();
+    if let Some(entry) = map.map.get(&(start, resource)) {
+        pages_changed(start, entry.end);
+    }
+    map.remove(resource, start);
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -12817,11 +12938,13 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             let key = (shadow.start, shadow.len as usize);
             if state.map.get(&key).is_some_and(|e| e.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, shadow))) {
                 if let Some(entry) = state.map.get_mut(&key) {
+                    pages_changed(key.0, entry.end);
                     entry.shadow = None;
                 }
             } else {
-                for entry in state.map.values_mut() {
+                for (key, entry) in state.map.iter_mut() {
                     if entry.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, shadow)) {
+                        pages_changed(key.0, entry.end);
                         entry.shadow = None;
                     }
                 }
@@ -13156,7 +13279,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             Some(Entry { shadow: Some(shadow), .. }) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    remember(address, len, stamp(address, len), shadow);
                 }
                 return BufferHit::Found(Some(shadow.clone()));
             }
@@ -16517,5 +16640,30 @@ mod heat_tests {
         assert_eq!(coldest_for(cold.clone(), 2 << 20), vec![(1, 0)]);
         assert_eq!(coldest_for(cold.clone(), 0), Vec::<(u64, u64)>::new());
         assert_eq!(coldest_for(cold, 64 << 20), vec![(1, 0), (2, 0), (3, 0), (4, 0)]);
+    }
+}
+
+#[cfg(test)]
+mod find_pages_tests {
+    use super::{BUFFERS_CHANGED, FIND_PAGES_HERE, Ordering, pages_changed, stamp};
+
+    /// `ARDEN_FIND_PAGES`: an ask's stamp moves when the buffers over its
+    /// own pages change and not for a change elsewhere; off, it is the map's
+    /// count, and the two ways never give the same stamp.
+    #[test]
+    fn an_answer_goes_by_the_pages_of_its_ask() {
+        // (Far from what other tests register.)
+        let at = 0x7e5a_0000_0000u64;
+        FIND_PAGES_HERE.set(true);
+        let before = stamp(at + 0x100, 0x200);
+        assert_eq!(before & 1, 1, "by pages");
+        pages_changed(at + (64 << 20), at + (65 << 20));
+        assert_eq!(stamp(at + 0x100, 0x200), before, "a change 64 MiB away");
+        pages_changed(at + 0x8000, at + 0x18000);
+        assert_ne!(stamp(at + 0x100, 0x200), before, "a change over its page");
+        let long = stamp(at, 32 << 16);
+        assert_eq!(long, BUFFERS_CHANGED.load(Ordering::SeqCst) << 1, "an ask over many pages goes by the map's count");
+        FIND_PAGES_HERE.set(false);
+        assert_eq!(stamp(at + 0x100, 0x200) & 1, 0, "off: the map's count");
     }
 }

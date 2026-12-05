@@ -243,9 +243,10 @@ thread_local! {
     /// The views of tables not made afresh that the list of this epoch
     /// ([`HostList::epoch`]) made readable, by their records, as what they
     /// were read and with which depth target only tested; and whether that
-    /// read the tested depth target ([`ready_views`]).
-    static READY_VIEWS: std::cell::RefCell<(u64, std::collections::HashMap<ReadyView, bool, std::hash::BuildHasherDefault<crate::host::AddressHash>>)> =
-        std::cell::RefCell::new((0, Default::default()));
+    /// read the tested depth target ([`ready_views`]). Of the list the
+    /// thread went by last, and with `ARDEN_READY_LISTS=1` of the few
+    /// before it ([`ready_lists`]).
+    static READY_VIEWS: std::cell::RefCell<ReadyMemos> = std::cell::RefCell::new(ReadyMemos::default());
     static SAME_ENTRIES: std::cell::RefCell<(u64, Vec<(SameEntry, bool)>)> =
         const { std::cell::RefCell::new((0, Vec::new())) };
 }
@@ -817,6 +818,10 @@ pub(crate) struct State {
     /// the records its program names, and whether it read the tested depth target
     /// ([`crate::arena_tables`]).
     table_memo: ((u64, u64, u64, u64), TableMemo),
+    /// `ARDEN_PORT_ROOTS`, `ARDEN_PORT_LIGHT`: renderer port 1's
+    /// whole-region buffers the host list holds ([`State::port_whole`]),
+    /// while its recording and `crate::port::gone_count` are these.
+    port_roots: ((u64, u64), Vec<std::sync::Arc<crate::port::Whole>>),
 }
 
 /// [`State::table_memo`]'s map.
@@ -2080,6 +2085,21 @@ fn snapshot_view_addresses(user_data: &[UserData], mut resolve: impl FnMut(u8, u
     addresses
 }
 
+/// A root constant buffer view's address on the card lies on 256 bytes.
+const CBV_ALIGN: u64 = 256;
+
+/// A title root constant buffer the translation reads raw, as a root SRV
+/// (renderer port 5, `ARDEN_PORT_CBV=1`): its address need only lie on 4
+/// bytes, the console's 16 always do, so it is bound where its bytes are
+/// rather than copied for being off 256 ([`State::root_view_raw`]).
+const RAW_CBV_ALIGN: u64 = 4;
+
+/// [`root_view_len_at`] of a root view as the console binds it (tests).
+#[cfg(test)]
+fn root_view_len(list: &HostList, address: u64, srv: bool) -> Option<(u64, Option<u64>)> {
+    root_view_len_at(list, address, srv, CBV_ALIGN)
+}
+
 /// The host address of a root view: its buffer's host copy, or for a
 /// constant buffer not 256-byte aligned there (the console needs 16) a
 /// copy in upload memory.
@@ -2089,13 +2109,11 @@ fn snapshot_view_addresses(user_data: &[UserData], mut resolve: impl FnMut(u8, u
 /// streams of a cutscene frame reach further, and what lay past the first
 /// megabyte was never brought up to date - meshes without bodies, exploded
 /// triangles. `ARDEN_ROOT_VIEW_MB` sets a limit again.)
-fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
-    root_view_len(list, address, srv).map(|(gpu, _)| gpu)
-}
-
-/// [`root_view`], with the bytes asked to be brought up to date (none for a
-/// constant buffer copied to scratch).
-fn root_view_len(list: &HostList, address: u64, srv: bool) -> Option<(u64, Option<u64>)> {
+/// With it, the bytes asked to be brought up to date (none for a constant
+/// buffer copied to scratch). A constant buffer is bound in place when its
+/// address on the card lies on `cbv_align` bytes ([`CBV_ALIGN`],
+/// [`RAW_CBV_ALIGN`]).
+fn root_view_len_at(list: &HostList, address: u64, srv: bool, cbv_align: u64) -> Option<(u64, Option<u64>)> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         std::env::var("ARDEN_ROOT_VIEW_MB")
@@ -2113,21 +2131,30 @@ fn root_view_len(list: &HostList, address: u64, srv: bool) -> Option<(u64, Optio
         && let Some((buffer, first)) = crate::arena_memory::constant(address, 1)
         // SAFETY: a live buffer.
         && let gpu = unsafe { buffer.GetGPUVirtualAddress() } + first
-        && gpu.is_multiple_of(256)
+        && gpu.is_multiple_of(cbv_align)
     {
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("roots.view.section", &mut mark);
+        crate::census::count(crate::census::Site::RootCbv, crate::census::Lies::Arena);
         return Some((gpu, None));
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::stage("roots.view.section_missed", &mut mark);
+    let site = if srv { crate::census::Site::RootSrv } else { crate::census::Site::RootCbv };
     let (shadow, len) = if srv {
         // (`ARDEN_STREAM_BOUND=1`: up to the next texture in use.)
-        let shadow = crate::shadow::find_stream(address)?;
+        let Some(shadow) = crate::shadow::find_stream(address) else {
+            crate::census::count(site, crate::census::Lies::None);
+            return None;
+        };
         let len = shadow.left(address).min(limit);
         (Some(shadow), len)
     } else {
-        match crate::shadow::find_root_cbv(address)? {
+        let Some(found) = crate::shadow::find_root_cbv(address) else {
+            crate::census::count(site, crate::census::Lies::None);
+            return None;
+        };
+        match found {
             crate::shadow::RootCbv::Shadow(shadow) => {
                 let len = shadow.left(address).min(crate::shadow::ROOT_CBV_LEN);
                 (Some(shadow), len)
@@ -2139,7 +2166,7 @@ fn root_view_len(list: &HostList, address: u64, srv: bool) -> Option<(u64, Optio
     crate::copystat::stage("roots.view.find", &mut mark);
     if let Some(shadow) = shadow {
         let gpu = shadow.gpu(address);
-        if srv || gpu % 256 == 0 {
+        if srv || gpu.is_multiple_of(cbv_align) {
             // (A root SRV gives no length: to the window's end, `crate::winreads`' wide.)
             if srv {
                 shadow.refresh_wide(list, address, len);
@@ -2150,9 +2177,11 @@ fn root_view_len(list: &HostList, address: u64, srv: bool) -> Option<(u64, Optio
             crate::book::root(gpu, len);
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("roots.view.refresh", &mut mark);
+            crate::census::count(site, crate::census::lies(&shadow, address));
             return Some((gpu, Some(len)));
         }
     }
+    crate::census::count(site, crate::census::Lies::Scratch);
     if let Some((_, gpu)) = list.place_constant(address as usize, len as usize) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("roots.view.placed", &mut mark);
@@ -3570,7 +3599,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("roots.user_data", &mut mark);
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
-                for &RootViewBinding { slot, param, biased } in views {
+                for &RootViewBinding { slot, param, biased, raw_cbv } in views {
                     crate::tail::note(l, crate::tail::Kind::RootView);
                     if srv && slot == arden_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
@@ -3607,7 +3636,7 @@ impl State {
                     if srv && slot == arden_shader::emit::SLOT_LIGHT_VIEWS {
                         // Ours (`ARDEN_TABLES_LIGHT`): where the buffer
                         // views of this draw's tables lie, for this stage.
-                        let Some(gpu) = self.light_records(list, &t.host.light_views, compute) else {
+                        let Some(gpu) = self.light_records(list, &t.host.light_views, compute, t.host.stage) else {
                             once!("no view heap or no scratch memory for a draw's view records (ARDEN_TABLES_LIGHT): the draw is dropped");
                             return false;
                         };
@@ -3721,7 +3750,10 @@ impl State {
                         }
                         continue;
                     }
-                    let tabled = srv && crate::pipeline::host::bounded_root_srvs();
+                    // (A title root constant buffer read raw, renderer port 5:
+                    // a root descriptor at the bytes a root constant buffer
+                    // is bound at, `crate::pipeline::host::raw_root_cbv`.)
+                    let tabled = srv && !raw_cbv && crate::pipeline::host::bounded_root_srvs();
                     if let Some(m) = &memory
                         && slot < 64
                         && m.roots >> slot & 1 == 1
@@ -3765,7 +3797,11 @@ impl State {
                         }
                         continue;
                     }
-                    let Some(mut gpu) = self.root_view(list, address, srv) else {
+                    let Some(mut gpu) = (if raw_cbv {
+                        self.root_view_raw(list, address)
+                    } else {
+                        self.root_view(list, address, srv)
+                    }) else {
                         continue;
                     };
                     if biased {
@@ -3882,6 +3918,7 @@ impl State {
         compute: bool,
         writes: bool,
     ) -> bool {
+        let _making = crate::census::making(crate::census::Maker::RootUav);
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let limit = *LIMIT.get_or_init(|| {
@@ -3938,12 +3975,17 @@ impl State {
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
         let index = if let Some(&(index, ref shadow)) = self.root_uav_slots.get(&key) {
+            crate::census::count(crate::census::Site::RootUav, crate::census::Lies::Known);
             if let Some((a, s)) = address.zip(shadow.as_ref()) {
                 ready(a, s);
             }
             index
         } else {
             let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
+            crate::census::count(
+                crate::census::Site::RootUav,
+                shadow.as_ref().map_or(crate::census::Lies::None, |(a, s)| crate::census::lies(s, *a)),
+            );
             let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| {
                 crate::host::settle_for_fence();
                 host.dynamic(1)
@@ -3997,6 +4039,7 @@ impl State {
         compute: bool,
         biased: bool,
     ) -> bool {
+        let _making = crate::census::making(crate::census::Maker::RootSrvTable);
         let heap = match self.heaps[0] {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
@@ -4018,6 +4061,7 @@ impl State {
             // As for root descriptors (`root_view`): all that is left of the
             // buffer is brought up to date. The first 1 MiB only left what lay
             // past it stale (most mesh vertex streams reach further).
+            crate::census::count(crate::census::Site::RootSrvTable, crate::census::Lies::Known);
             if let Some((a, s)) = address.zip(shadow.as_ref()) {
                 self.refresh_tail(list, s, a);
             }
@@ -4028,6 +4072,10 @@ impl State {
             let shadow = address.and_then(|a| crate::shadow::find_stream(a).map(|s| (a, s)));
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("roots.srv.miss_find", &mut mark);
+            crate::census::count(
+                crate::census::Site::RootSrvTable,
+                shadow.as_ref().map_or(crate::census::Lies::None, |(a, s)| crate::census::lies(s, *a)),
+            );
             let Some(index) = host.dynamic(1).or_else(|| unparked_room(key.0, host, 1)).or_else(|| {
                 crate::host::settle_for_fence();
                 host.dynamic(1)
@@ -4087,15 +4135,36 @@ impl State {
         true
     }
 
-    /// [`root_view`], or what it gave for the same view earlier in the list
+    /// [`root_view_len_at`], or what it gave for the same view earlier in the list
     /// when nothing it looks at has moved since (`root_views`). Draws mostly
     /// bind the root views the draw before bound.
     fn root_view(&mut self, list: &HostList, address: u64, srv: bool) -> Option<u64> {
+        self.root_view_at(list, address, srv, CBV_ALIGN)
+    }
+
+    /// [`State::root_view`] of a title root constant buffer the translation
+    /// reads raw (`ARDEN_PORT_CBV=1`, bound as a root SRV): bound where its
+    /// bytes are when its address on the card lies on 4 bytes, not 256
+    /// ([`RAW_CBV_ALIGN`]), so the copies made for the console's 16 go.
+    /// Otherwise as a root constant buffer: its length `ROOT_CBV_LEN`, and a
+    /// loose one with no window copied to scratch as before.
+    fn root_view_raw(&mut self, list: &HostList, address: u64) -> Option<u64> {
+        self.root_view_at(list, address, false, RAW_CBV_ALIGN)
+    }
+
+    fn root_view_at(&mut self, list: &HostList, address: u64, srv: bool, cbv_align: u64) -> Option<u64> {
+        if !srv
+            && crate::port::roots()
+            && let Some(gpu) = self.port_root(list, address, cbv_align)
+        {
+            return Some(gpu);
+        }
         // (`ARDEN_AB` can flip it in one run.)
         if !crate::asked_for!("ARDEN_ROOT_SAME") {
-            return root_view(list, address, srv);
+            return root_view_len_at(list, address, srv, cbv_align).map(|(gpu, _)| gpu);
         }
-        let key = (address, u64::from(srv));
+        // (A raw constant buffer's view may differ from the same address as a root CBV's.)
+        let key = (address, u64::from(srv) | u64::from(cbv_align != CBV_ALIGN) << 1);
         let at = (list.epoch(), crate::shadow::changes());
         if let Some(&(epoch, changes, gpu, _len)) = self.root_views.get(&key)
             && (epoch, changes) == at
@@ -4105,15 +4174,111 @@ impl State {
                 crate::copystat::add(crate::copystat::C::RootSameHit, 1);
                 crate::book::root(gpu, _len);
             }
+            crate::census::count(if srv { crate::census::Site::RootSrv } else { crate::census::Site::RootCbv }, crate::census::Lies::Known);
             return Some(gpu);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::RootSameMiss, 1);
-        let (gpu, len) = root_view_len(list, address, srv)?;
+        let (gpu, len) = root_view_len_at(list, address, srv, cbv_align)?;
         if let Some(len) = len {
             self.root_views.insert(key, (at.0, at.1, gpu, len));
         }
         Some(gpu)
+    }
+
+    /// `ARDEN_PORT_ROOTS=1` (`crate::port::roots`): a root constant buffer
+    /// at an address of renderer port 1 that lies on `align` bytes (256; 4 for
+    /// one read raw, [`State::root_view_raw`]), bound at the
+    /// card's address of that byte in its region's one buffer
+    /// (`crate::port::Whole`), found by arithmetic. Instead of looking among
+    /// the title's buffers for the one placed over it and asking it brought
+    /// up to date, which the card reading the title's memory in place never
+    /// needs: in a measured run the asks of the port's memory, of every kind,
+    /// were 20,000-28,000 a frame (12-03's census, `crate::shadow`
+    /// `refresh_as`). The list holds the region's
+    /// buffer until it is reset, so it is looked up once a list and region.
+    /// `None` leaves the address to [`root_view_len_at`], as before: outside the
+    /// port, or not on `align` bytes (a copy, as before).
+    /// shortcut: root constant buffers only. They are written by the title's
+    /// CPU; whether a read through this buffer is ordered after a write the
+    /// card made through another buffer over the same pages is not checked
+    /// yet (root SRVs and views come after that). Nor is a title buffer in a
+    /// region that was kept as a host copy (its placing refused): the card
+    /// would read the title's bytes, not the copy's.
+    fn port_root(&mut self, list: &HostList, address: u64, align: u64) -> Option<u64> {
+        if !address.is_multiple_of(align) {
+            return None;
+        }
+        let i = self.port_whole(list, address)?;
+        let whole = &self.port_roots.1[i];
+        // The region's buffer starts on 64 KiB: the address's alignment is the title's.
+        Some(whole.gpu + (address - whole.start))
+    }
+
+    /// The index in `port_roots` of the whole-region buffer of renderer port
+    /// 1 holding `address`, held by the host list until it is reset: looked
+    /// up once a list and region (and again when a region went). `None`:
+    /// not in the port.
+    fn port_whole(&mut self, list: &HostList, address: u64) -> Option<usize> {
+        if !crate::port::holds(address) {
+            return None;
+        }
+        let key = (list.recording(), crate::port::gone_count());
+        if self.port_roots.0 != key {
+            self.port_roots = (key, Vec::new());
+        }
+        if let Some(i) = self.port_roots.1.iter().position(|w| w.start <= address && address < w.end) {
+            return Some(i);
+        }
+        let whole = crate::port::whole(address)?;
+        list.keep_port_whole(whole.clone());
+        self.port_roots.1.push(whole);
+        Some(self.port_roots.1.len() - 1)
+    }
+
+    /// `ARDEN_PORT_LIGHT=1` (`crate::port::light`): the record of `view` (a
+    /// constant buffer, or a buffer view shaders read) when all its bytes
+    /// lie in a region of renderer port 1, from on a dword: the home slot
+    /// showing the region's one buffer (`crate::port::Whole`, one home a
+    /// region and view heap), the view's first byte in it by arithmetic, and
+    /// kept (in place, nothing to bring up to date). `crate::light::place`
+    /// instead looks among the title's buffers for the one placed over the
+    /// bytes (`buffer_copy`, `shadow::find`) and asks it brought up to date,
+    /// which the card reading the title's memory never needs: 0.20 of light
+    /// records' 0.36 processors in the 12-03 profile. `None` leaves the
+    /// view to it, as before.
+    /// shortcut: as [`State::port_root`]'s, a title buffer in a region kept
+    /// as a host copy (its placing refused, the port's line counts them) is
+    /// read in the title's memory, not in its copy.
+    fn port_light(
+        &mut self,
+        list: &HostList,
+        heap: usize,
+        host: &crate::descriptor::host::HostHeap,
+        view: &crate::descriptor::View,
+    ) -> Option<([u32; 3], bool)> {
+        use crate::descriptor::View;
+        const BUFFER: u32 = D3D12_SRV_DIMENSION_BUFFER.0 as u32;
+        let (address, bytes) = match view {
+            &View::Constant(address, size) => (address, u64::from(size)),
+            View::Shader(_, Some(desc)) if desc[1] == BUFFER => crate::descriptor::host::buffer_range(view)?,
+            View::Placed(false, resource, desc) if resource[0] == 1 && desc[1] == BUFFER => {
+                crate::descriptor::host::buffer_range(view)?
+            }
+            _ => return None,
+        };
+        if bytes == 0 || !address.is_multiple_of(4) {
+            return None;
+        }
+        let i = self.port_whole(list, address)?;
+        let whole = self.port_roots.1[i].clone();
+        if address.checked_add(bytes)? > whole.end {
+            return None;
+        }
+        let (first, bytes) = crate::light::fits(address - whole.start, bytes)?;
+        let slot = self.light_home(heap, host, Some(&whole.buffer))?;
+        crate::light::count(crate::light::Count::InPlace, 1);
+        Some(([slot, first, bytes], true))
     }
 
     /// `ARDEN_ROOT_WINDOWS=1`: each root SRV of the title that `stage`'s
@@ -4130,6 +4295,13 @@ impl State {
     /// same translation: `ARDEN_AB` can flip it while the title runs.
     /// shortcut: a read before the title's address reads the copy there,
     /// not zeros.
+    /// With `ARDEN_PORT_ROOTS=1`, one in a region of renderer port 1 is bound
+    /// as the home slot of the region's one buffer (`crate::port::Whole`,
+    /// [`State::port_whole`]), its bias the address less the region's start:
+    /// nothing looked up, no slot made, nothing asked brought up to date (the
+    /// card reads the title's memory). The hot draws' mesh vertex streams are
+    /// such root SRVs: 12-03's roots5diag counted ~7,000 a frame bound at
+    /// addresses new to their list, 11 ms a frame on the list threads.
     fn root_window_binds(&mut self, list: &HostList, stage: &crate::pipeline::host::Stage, compute: bool) {
         self.root_window_binds.clear();
         if !arden_shader::emit::root_windows()
@@ -4160,6 +4332,20 @@ impl State {
             let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(b.slot)) else {
                 continue;
             };
+            if crate::port::roots()
+                && let Some(i) = self.port_whole(list, address)
+            {
+                let whole = self.port_roots.1[i].clone();
+                // (A region is at most 512 MB: the bias fits.)
+                if let Ok(bias) = u32::try_from(address - whole.start)
+                    && let Some(index) = self.light_home(heap, host, Some(&whole.buffer))
+                {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::stage("roots.win.port", &mut mark);
+                    self.root_window_binds.push((b.slot, bias, host.gpu_handle(index).ptr));
+                    continue;
+                }
+            }
             let kept = self.root_windows.1.iter().find(|w| w.0 <= address && address < w.1).map(|w| w.2.clone());
             let s = match kept {
                 Some(s) => {
@@ -4952,6 +5138,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         mut sync: Option<&mut BakeSync>,
     ) -> bool {
+        let _making = crate::census::making(crate::census::Maker::HeapTextures);
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("ARDEN_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return true;
@@ -7009,7 +7196,7 @@ impl State {
             }
             // The list's own copy of these bytes as of its submission, one
             // for every ask until it next writes title memory: what root
-            // constant buffers not on 256 bytes read ([`root_view_len`]).
+            // constant buffers not on 256 bytes read ([`root_view_len_at`]).
             // Filled where it lies. (The port: on this base the list keeps
             // them, `HostList::fill_scratch`, so a range asked for again
             // after the list's epoch moved for another reason than a write
@@ -7056,9 +7243,23 @@ impl State {
     ///   recording if it lies in title memory in place,
     ///   `ARDEN_TABLES_LIGHT_KEEP`) or is found now, and 16 bytes a view
     ///   are written.
-    fn light_records(&mut self, list: &HostList, views: &[arden_shader::emit::LightView], compute: bool) -> Option<u64> {
+    fn light_records(
+        &mut self,
+        list: &HostList,
+        views: &[arden_shader::emit::LightView],
+        compute: bool,
+        stage: arden_shader::HwStage,
+    ) -> Option<u64> {
         use crate::light::Count;
         const VIEWS: usize = arden_shader::emit::LIGHT_VIEWS;
+        // (Diagnostics, `ARDEN_LIST_CENSUS=1`: the views by what the card
+        // could read through port 1, `crate::census::c`.)
+        #[cfg(feature = "diagnostics")]
+        let c_on = crate::census::on();
+        #[cfg(feature = "diagnostics")]
+        let c_stage = crate::census::c::stage_of(compute, stage);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = stage;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // (Diagnostics, `ARDEN_CALL_STATS=1`: the parts of a set, `light.*`.)
@@ -7104,11 +7305,23 @@ impl State {
             let same_epoch = memo.epoch == epoch;
             let mut changed = 0u64;
             #[cfg(feature = "diagnostics")]
+            let mut c_all_port = n > 0;
+            #[cfg(feature = "diagnostics")]
             crate::copystat::stage("light.begin", &mut mark);
             for (i, v) in views[..n].iter().enumerate() {
                 let (handle, words) = place(self, v);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::stage("light.place", &mut mark);
+                #[cfg(feature = "diagnostics")]
+                let c_class = if c_on {
+                    crate::census::c::table(handle);
+                    let class = crate::census::c::class(words);
+                    c_all_port &= class != crate::census::c::OTHER;
+                    crate::copystat::stage("light.c", &mut mark);
+                    class
+                } else {
+                    crate::census::c::OTHER
+                };
                 let from = match (handle, words) {
                     (None, _) => NO_TABLE,
                     (_, None) => NO_RECORD,
@@ -7116,16 +7329,29 @@ impl State {
                 };
                 let (was, kept) = memo.from[i];
                 if was == from && (kept || same_epoch) {
+                    crate::census::count(crate::census::Site::light(words), crate::census::Lies::Same);
+                    #[cfg(feature = "diagnostics")]
+                    if c_on {
+                        crate::census::c::view(c_stage, c_class, crate::census::c::SAME);
+                    }
                     continue;
                 }
                 changed += 1;
                 let ([slot, first, bytes], kept) = self.light_record(list, heap, host, handle.unwrap_or(0), words);
+                #[cfg(feature = "diagnostics")]
+                if c_on {
+                    crate::census::c::view(c_stage, c_class, crate::census::c::take_path());
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::stage("light.record", &mut mark);
                 memo.from[i] = (from, kept);
                 memo.set[i] = [slot, first, bytes, 0];
             }
             memo.epoch = epoch;
+            #[cfg(feature = "diagnostics")]
+            if c_on {
+                crate::census::c::set(c_stage, changed > 0, c_all_port);
+            }
             let gpu = if changed == 0 && memo.gpu != 0 {
                 crate::light::count(Count::SetsSame, 1);
                 Some(memo.gpu)
@@ -7180,10 +7406,23 @@ impl State {
         // Whether nothing that changes in the list can make the set another
         // one (`crate::light::Records::begin`).
         let mut stable = true;
+        #[cfg(feature = "diagnostics")]
+        let mut c_all_port = n > 0;
         for (&(handle, words), out) in records[..n].iter().zip(&mut set) {
             let ([slot, first, bytes], kept) = self.light_record(list, heap, host, handle, words);
+            #[cfg(feature = "diagnostics")]
+            if c_on {
+                crate::census::c::table((handle != 0).then_some(handle));
+                let class = crate::census::c::class(words);
+                c_all_port &= class != crate::census::c::OTHER;
+                crate::census::c::view(c_stage, class, crate::census::c::take_path());
+            }
             stable &= kept;
             *out = [slot, first, bytes, 0];
+        }
+        #[cfg(feature = "diagnostics")]
+        if c_on {
+            crate::census::c::set(c_stage, true, c_all_port);
         }
         let bytes = size_of_val(&set[..n.max(1)]);
         let (gpu, to) = self.light.room(list, bytes as u32)?;
@@ -7278,12 +7517,18 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
+        if words.is_none() {
+            crate::census::count(crate::census::Site::light(None), crate::census::Lies::None);
+        }
         let found = match words {
             None if handle == 0 => Err(Count::NoTable),
             None => Err(Count::NoView),
             Some(words) => match self.light.known(words) {
                 Some((record, kept)) => {
                     crate::light::count(Count::Known, 1);
+                    crate::census::count(crate::census::Site::light(Some(words)), crate::census::Lies::Known);
+                    #[cfg(feature = "diagnostics")]
+                    crate::census::c::path(crate::census::c::KNOWN);
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::stage("light.known", &mut mark);
                     Ok((record, kept))
@@ -7293,6 +7538,7 @@ impl State {
                     crate::copystat::stage("light.unknown", &mut mark);
                     let began = crate::late::begin_often(crate::late::What::Placed);
                     // (Found by this thread for another list: `ARDEN_LIGHT_FOUND`.)
+                    let mut ported = None;
                     let place = match crate::light::place_found(list, words) {
                         Some(place) => {
                             #[cfg(feature = "diagnostics")]
@@ -7303,17 +7549,31 @@ impl State {
                             let view = crate::descriptor::view(handle);
                             #[cfg(feature = "diagnostics")]
                             crate::copystat::stage("light.view", &mut mark);
-                            view.ok_or(Count::NoView).and_then(|view| crate::light::place(list, &view, Some(words)))
+                            ported = view
+                                .as_ref()
+                                .filter(|_| crate::port::light())
+                                .and_then(|view| self.port_light(list, heap, host, view));
+                            match ported {
+                                // (Not looked at: `ported` is the record.)
+                                Some(_) => Err(Count::InPlace),
+                                None => view.ok_or(Count::NoView).and_then(|view| crate::light::place(list, &view, Some(words))),
+                            }
                         }
                     };
                     crate::late::took_often(crate::late::What::Placed, began);
+                    if place.is_err() {
+                        crate::census::count(crate::census::Site::light(Some(words)), crate::census::Lies::None);
+                    }
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::stage("light.find", &mut mark);
-                    let record = place.and_then(|place| {
-                        let slot = self.light_home(heap, host, Some(&place.buffer)).ok_or(Count::NoRoom)?;
-                        crate::light::count(place.kind, 1);
-                        Ok(([slot, place.first, place.bytes], place.kind == Count::InPlace))
-                    });
+                    let record = match ported {
+                        Some(record) => Ok(record),
+                        None => place.and_then(|place| {
+                            let slot = self.light_home(heap, host, Some(&place.buffer)).ok_or(Count::NoRoom)?;
+                            crate::light::count(place.kind, 1);
+                            Ok(([slot, place.first, place.bytes], place.kind == Count::InPlace))
+                        }),
+                    };
                     // (What reads zeros is known as that too, by a record
                     // without bytes: counted here, once. No view and no
                     // buffer view are so for good.)
@@ -7356,6 +7616,7 @@ impl State {
     /// in this list. For `None`, a slot of the list's own that reads zeros.
     /// `None`: no slot is free.
     fn light_home(&mut self, heap: usize, host: &crate::descriptor::host::HostHeap, buffer: Option<&ID3D12Resource>) -> Option<u32> {
+        let _making = crate::census::making(crate::census::Maker::LightHome);
         let known = match buffer {
             Some(buffer) => self.light.home(heap, host.id(), buffer),
             None => self.light.zeros(heap),
@@ -7469,7 +7730,7 @@ impl State {
             let key = u64::from(generation) << 32 | u64::from(i);
             host.shows_record(index, key)
                 && !host.shows_taken_over(index)
-                && ready_view(epoch, (key, ready_kind(u.kind), tested)).is_some()
+                && ready_view(list_at(list), epoch, (key, ready_kind(u.kind), tested)).is_some()
         })
     }
 
@@ -7565,7 +7826,7 @@ impl State {
         let mut depth = false;
         for u in &group.entries {
             let ready = crate::descriptor::record_at(table + u64::from(u.table_offset_dwords) * 4)
-                .and_then(|[_, i, generation]| ready_view(epoch, (u64::from(generation) << 32 | u64::from(i), ready_kind(u.kind), TESTED_DEPTH.get().0)));
+                .and_then(|[_, i, generation]| ready_view(list_at(list), epoch, (u64::from(generation) << 32 | u64::from(i), ready_kind(u.kind), TESTED_DEPTH.get().0)));
             match ready {
                 Some(read_depth) => depth |= read_depth,
                 None => return,
@@ -7589,7 +7850,7 @@ impl State {
             let handle = table + u64::from(u.table_offset_dwords) * 4;
             let [_, i, generation] = crate::descriptor::record_at(handle)?;
             let key = (u64::from(generation) << 32 | u64::from(i), ready_kind(u.kind), TESTED_DEPTH.get().0);
-            depth |= match ready_view(list.ready_epoch(), key) {
+            depth |= match ready_view(list_at(list), list.ready_epoch(), key) {
                 Some(depth) => depth,
                 None => made_readable(list, u.kind, key, &crate::descriptor::view(handle)?)?,
             };
@@ -7672,7 +7933,7 @@ impl State {
             if let Some(texture) = host.shows_record_texture(index, record)
                 && crate::descriptor::live(i, generation)
                 && (texture || !host.shows_taken_over_lean(index))
-                && let Some(depth) = ready_view(list.ready_epoch(), (record, ready_kind(u.kind), tested))
+                && let Some(depth) = ready_view(list_at(list), list.ready_epoch(), (record, ready_kind(u.kind), tested))
             {
                 if crate::arena_tables::counting() {
                     crate::arena_tables::entry(Some(false));
@@ -7759,7 +8020,7 @@ impl State {
                 _ => None,
             };
             let epoch = list.ready_epoch();
-            let was_ready = known.and_then(|key| ready_view(epoch, key));
+            let was_ready = known.and_then(|key| ready_view(list_at(list), epoch, key));
             match (known, was_ready) {
                 (_, Some(depth)) => {
                     if depth {
@@ -8108,7 +8369,7 @@ impl State {
                         && let Some([_, i, generation]) = crate::descriptor::record_at(handle)
                     {
                         let key = (u64::from(generation) << 32 | u64::from(i), ready_kind(u.kind), depth_before.0);
-                        match ready_view(list.ready_epoch(), key) {
+                        match ready_view(list_at(list), list.ready_epoch(), key) {
                             Some(depth) => {
                                 if depth {
                                     TESTED_DEPTH.set((depth_before.0, true));
@@ -9929,20 +10190,119 @@ type ReadyView = (u64, u8, usize);
 
 /// Whether the list at `epoch` made the view `key` readable ([`READY_VIEWS`]),
 /// and if so whether that read the tested depth target.
-fn ready_view(epoch: u64, key: ReadyView) -> Option<bool> {
-    READY_VIEWS.with_borrow(|(at, seen)| if *at == epoch { seen.get(&key).copied() } else { None })
+/// (`list`: the list's address, [`list_at`].)
+fn ready_view(list: usize, epoch: u64, key: ReadyView) -> Option<bool> {
+    READY_VIEWS.with_borrow_mut(|m| {
+        if m.at.1 != epoch {
+            if !ready_lists() || !m.others.iter().any(|o| o.0 == (list, epoch)) {
+                return None;
+            }
+            m.go_by(list, epoch);
+        }
+        m.seen.get(&key).copied()
+    })
 }
 
-/// The list at `epoch` made the view `key` readable; `depth`: that read the
-/// tested depth target. What another epoch's list made is forgotten.
-fn note_ready_view(epoch: u64, key: ReadyView, depth: bool) {
-    READY_VIEWS.with_borrow_mut(|(at, seen)| {
-        if *at != epoch {
-            *at = epoch;
-            seen.clear();
+/// The list `list` at `epoch` made the view `key` readable; `depth`: that
+/// read the tested depth target. What another list made at its epoch is
+/// forgotten, or kept with `ARDEN_READY_LISTS=1` ([`ready_lists`]).
+fn note_ready_view(list: usize, epoch: u64, key: ReadyView, depth: bool) {
+    READY_VIEWS.with_borrow_mut(|m| {
+        if m.at.1 != epoch {
+            if ready_lists() {
+                m.go_by(list, epoch);
+            } else {
+                #[cfg(feature = "diagnostics")]
+                if !m.seen.is_empty() && m.at.0 != list {
+                    crate::copystat::add(crate::copystat::C::ReadyMemoLeft, 1);
+                }
+                m.at = (list, epoch);
+                m.seen.clear();
+            }
         }
-        seen.insert(key, depth);
+        m.seen.insert(key, depth);
     });
+}
+
+/// A list as [`READY_VIEWS`] tells lists apart: its address. (Another list
+/// at the same address later has another epoch.)
+fn list_at(list: &HostList) -> usize {
+    std::ptr::from_ref(list) as usize
+}
+
+/// A memo of [`READY_VIEWS`].
+type ReadyMap = std::collections::HashMap<ReadyView, bool, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
+/// [`READY_VIEWS`]: the memo of the list (its address) and epoch a list
+/// thread went by last, and with `ARDEN_READY_LISTS=1` those of the lists
+/// before it, newest last.
+#[derive(Default)]
+struct ReadyMemos {
+    at: (usize, u64),
+    seen: ReadyMap,
+    others: Vec<((usize, u64), ReadyMap)>,
+}
+
+/// The most memos of other lists a list thread keeps ([`ReadyMemos`]).
+const READY_LISTS_MOST: usize = 7;
+
+impl ReadyMemos {
+    /// The memo of `list` at `epoch` is the one gone by: the one kept of it
+    /// if it is at that epoch still (one at an earlier epoch is of no use),
+    /// else an empty one. The memo gone by till now is kept, unless empty
+    /// or of the same list (at an earlier epoch).
+    fn go_by(&mut self, list: usize, epoch: u64) {
+        let kept = match self.others.iter().position(|o| o.0.0 == list) {
+            Some(i) => {
+                let (at, seen) = self.others.remove(i);
+                (at.1 == epoch).then_some(seen)
+            }
+            None => None,
+        };
+        #[cfg(feature = "diagnostics")]
+        if kept.is_some() {
+            crate::copystat::add(crate::copystat::C::ReadyMemoKept, 1);
+        }
+        let mut seen = kept.unwrap_or_default();
+        std::mem::swap(&mut self.seen, &mut seen);
+        let was = std::mem::replace(&mut self.at, (list, epoch));
+        if !seen.is_empty() && was.0 != list {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::ReadyMemoLeft, 1);
+            if self.others.len() >= READY_LISTS_MOST {
+                self.others.remove(0);
+            }
+            self.others.push((was, seen));
+        }
+    }
+}
+
+/// `ARDEN_READY_LISTS=1` (off; `ARDEN_AB` flips it while the title runs): a
+/// list thread keeps what the last few lists it translated made readable
+/// ([`READY_VIEWS`]), each for its epoch, not only the last one's.
+///
+/// Why: with `ARDEN_THIN` a recording is translated chunk by chunk, by
+/// whichever list thread is free (`list/thin.rs`: a recording that has
+/// caught up with the title goes back to the queue), so a thread goes from
+/// list to list many times a frame, and each time it forgot what the list
+/// before had made readable: when it came back to that list, at the same
+/// epoch, each view of its tables was made readable again
+/// (`direct.ready`, 10.5 ms a frame of the list threads in arena-bind's
+/// census of 12-04, release, about 0.19 processors). What a note says holds
+/// for its list while its epoch stands, whichever thread noted it, as
+/// before. Step B of the parent fork's `LISTS-NEXT.md`.
+fn ready_lists() -> bool {
+    #[cfg(test)]
+    if READY_LISTS_HERE.get() {
+        return true;
+    }
+    crate::asked_for!("ARDEN_READY_LISTS")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`ready_lists`] on.
+    static READY_LISTS_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `ARDEN_TABLES_LIGHT_SAME=0`: every table not made afresh is read at
@@ -9965,6 +10325,7 @@ fn same_table_key(group: &TableGroup, contents: u64) -> u64 {
 /// that read the tested depth target. `None`, and nothing noted: its texture
 /// was left for later for want of room, and is asked for again.
 fn made_readable(list: &HostList, kind: ResourceType, key: ReadyView, view: &View) -> Option<bool> {
+    let _making = crate::census::making(crate::census::Maker::Readable);
     let before = TESTED_DEPTH.get();
     TESTED_DEPTH.set((before.0, false));
     let _ = crate::residency::take_staging_deferred();
@@ -9976,7 +10337,7 @@ fn made_readable(list: &HostList, kind: ResourceType, key: ReadyView, view: &Vie
     }
     // (The epoch as it is now: what this changed itself it need not do
     // again.)
-    note_ready_view(list.ready_epoch(), key, depth);
+    note_ready_view(list_at(list), list.ready_epoch(), key, depth);
     Some(depth)
 }
 
@@ -10816,17 +11177,47 @@ mod tests {
     #[test]
     fn a_view_made_readable_is_known_by_its_record_for_the_lists_epoch() {
         let key = (0x4000_0001_0000_0007u64, super::ready_kind(super::ResourceType::Srv), 0usize);
-        assert_eq!(super::ready_view(71, key), None);
-        super::note_ready_view(71, key, false);
-        assert_eq!(super::ready_view(71, key), Some(false));
-        assert_eq!(super::ready_view(71, (key.0, super::ready_kind(super::ResourceType::Sampler), key.2)), None, "read as another kind");
-        assert_eq!(super::ready_view(71, (key.0, key.1, 0x5000)), None, "with a depth target only tested");
-        super::note_ready_view(71, (key.0, key.1, 0x5000), true);
-        assert_eq!(super::ready_view(71, (key.0, key.1, 0x5000)), Some(true), "which this view is");
-        assert_eq!(super::ready_view(72, key), None, "something changed in the list");
-        super::note_ready_view(72, (key.0 + 1, key.1, key.2), false);
-        assert_eq!(super::ready_view(71, key), None);
-        assert_eq!(super::ready_view(72, key), None, "what the other epoch knew is forgotten");
+        assert_eq!(super::ready_view(1, 71, key), None);
+        super::note_ready_view(1, 71, key, false);
+        assert_eq!(super::ready_view(1, 71, key), Some(false));
+        assert_eq!(super::ready_view(1, 71, (key.0, super::ready_kind(super::ResourceType::Sampler), key.2)), None, "read as another kind");
+        assert_eq!(super::ready_view(1, 71, (key.0, key.1, 0x5000)), None, "with a depth target only tested");
+        super::note_ready_view(1, 71, (key.0, key.1, 0x5000), true);
+        assert_eq!(super::ready_view(1, 71, (key.0, key.1, 0x5000)), Some(true), "which this view is");
+        assert_eq!(super::ready_view(1, 72, key), None, "something changed in the list");
+        super::note_ready_view(1, 72, (key.0 + 1, key.1, key.2), false);
+        assert_eq!(super::ready_view(1, 71, key), None);
+        assert_eq!(super::ready_view(1, 72, key), None, "what the other epoch knew is forgotten");
+        // Off, another list's note forgets this one's, as before.
+        super::note_ready_view(2, 90, key, false);
+        assert_eq!(super::ready_view(1, 72, (key.0 + 1, key.1, key.2)), None, "forgotten for another list");
+    }
+
+    /// `ARDEN_READY_LISTS`: a list thread that goes from list to list keeps
+    /// what each made readable for its epoch; a list's memo at an earlier
+    /// epoch is no use, and the oldest go once more lists than kept went by.
+    #[test]
+    fn a_thread_keeps_what_each_list_made_readable_for_its_epoch() {
+        super::READY_LISTS_HERE.set(true);
+        let key = (0x4000_0002_0000_0009u64, super::ready_kind(super::ResourceType::Srv), 0usize);
+        super::note_ready_view(10, 1000, key, false);
+        super::note_ready_view(11, 1100, (key.0 + 1, key.1, key.2), true);
+        assert_eq!(super::ready_view(10, 1000, key), Some(false), "list 10, back at its epoch");
+        assert_eq!(super::ready_view(11, 1100, (key.0 + 1, key.1, key.2)), Some(true), "list 11 too");
+        assert_eq!(super::ready_view(10, 1000, (key.0 + 1, key.1, key.2)), None, "what list 11 made is its own");
+        // List 10 moved on: its new epoch knows nothing, and the old one is gone.
+        super::note_ready_view(10, 1001, (key.0 + 2, key.1, key.2), false);
+        assert_eq!(super::ready_view(10, 1001, key), None);
+        assert_eq!(super::ready_view(10, 1000, key), None, "an earlier epoch of the same list");
+        assert_eq!(super::ready_view(11, 1100, (key.0 + 1, key.1, key.2)), Some(true));
+        // More lists than are kept: the oldest goes.
+        for list in 20..20 + super::READY_LISTS_MOST {
+            super::note_ready_view(list, 2000 + list as u64, key, false);
+        }
+        super::note_ready_view(99, 9900, key, false);
+        assert_eq!(super::ready_view(11, 1100, (key.0 + 1, key.1, key.2)), None, "the oldest went");
+        assert_eq!(super::ready_view(20 + super::READY_LISTS_MOST - 1, 2000 + (20 + super::READY_LISTS_MOST - 1) as u64, key), Some(false));
+        super::READY_LISTS_HERE.set(false);
     }
 
     /// `ARDEN_TABLES_LIGHT`: a list reads a host buffer through one slot
@@ -12262,7 +12653,7 @@ mod zero_alloc_tests {
 
 #[cfg(test)]
 mod root_cbv_tests {
-    use super::root_view_len;
+    use super::{RAW_CBV_ALIGN, root_view_len, root_view_len_at};
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
     use windows::Win32::Graphics::Direct3D12::{
@@ -12491,6 +12882,16 @@ void cs(uint3 tid : SV_DispatchThreadID) {
         let got_reg_unaligned = run_readback(&list3, gpu_reg_unaligned, ((reg_len - 0x20) / 4) as usize);
         assert_eq!(got_reg_unaligned[0], 0xa300_0000 + 8);
         assert_eq!(got_reg_unaligned[1015], 0xa300_0000 + 1023);
+        // The same address read raw (`ARDEN_PORT_CBV`, a root SRV: 4 bytes are enough) is
+        // bound in the title buffer's copy, not copied.
+        let list3r = host.new_list().expect("host list 3, raw");
+        let (gpu_raw, len_raw) =
+            root_view_len_at(&list3r, reg_start + 0x20, false, RAW_CBV_ALIGN).expect("unaligned registered raw root CBV");
+        assert_eq!(gpu_raw, gpu_reg_aligned + 0x20, "where the title buffer's copy holds it");
+        assert_eq!(len_raw, Some(reg_len - 0x20));
+        // (Its bytes: those `got_reg` read from that copy, 0x20 on. The readback binds a
+        // CBV, which must lie on 256, so it cannot read this address itself.)
+        drop(list3r);
 
         crate::shadow::unregister(0x2024_d001, reg_start);
 

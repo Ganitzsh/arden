@@ -3,9 +3,12 @@
 //! `<hash>.<stage>.cdxil` named in `CARD_COST_HASHES` (comma-separated
 //! `hash.stage`) is read from `CARD_COST_DIR` (a folder of a title's programs),
 //! translated for a host of 32-lane waves as the runtime does on NVIDIA (or
-//! as on an AMD RDNA card: `CARD_COST_WAVE=64 CARD_COST_RDNA=1`), and
+//! as on an AMD RDNA card: `CARD_COST_WAVE=64 CARD_COST_RDNA=1`; with the
+//! host's raw twins of its views, as on a card that takes heaps of 2^22
+//! views: `CARD_COST_TWINS=1`), and
 //! written to `CARD_COST_OUT` as `<hash>.<stage>.dxil`, with a line of
-//! counts. Ignored: it needs such a folder; run it by name.
+//! counts and the root views it reads (which `ARDEN_PORT_CBV` moves from
+//! constant buffers to SRVs). Ignored: it needs such a folder; run it by name.
 
 use super::lower;
 
@@ -28,6 +31,11 @@ fn translate_hot_programs() {
     let rdna_was = lower::TEST_RDNA.replace(
         std::env::var_os("CARD_COST_RDNA").is_some_and(|v| v == "1").then(super::rdna_float),
     );
+    // `CARD_COST_TWINS=1`: with the host's raw twins of its buffer views, at the place the
+    // runtime gives them when the card takes heaps of 2^22 views (`ARDEN_RAW_VIEWS`, on unless
+    // 0): picked buffers, and with `ARDEN_PORT_CBV=1` tables' constant buffers, are read there.
+    let twins_was = super::shader::RAW_VIEWS_HERE
+        .replace(std::env::var_os("CARD_COST_TWINS").is_some_and(|v| v == "1").then_some(1 << 21));
     let mut validator = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()).ok();
     for name in hashes.split(',').map(str::trim).filter(|n| !n.is_empty()) {
         let Ok(bytes) = std::fs::read(dir.join(format!("{name}.cdxil"))) else {
@@ -77,11 +85,14 @@ fn translate_hot_programs() {
                     })
                     .unwrap_or_default();
                 eprintln!(
-                    "{name}: wave64 {} threads {threads} vgprs {} console {} instructions; {} bytes of DXIL ({valid}); {counts}",
+                    "{name}: wave64 {} threads {threads} vgprs {} console {} instructions; {} bytes of DXIL ({valid}); {counts}; root views cbv {:?} srv {:?} uav {:?}",
                     main.wave64,
                     main.vgprs,
                     insts,
-                    host.dxil.len()
+                    host.dxil.len(),
+                    host.root_cbvs,
+                    host.root_srvs,
+                    host.root_uavs,
                 );
             }
             Err(e) => eprintln!("{name}: wave64 {} console {insts} instructions; refused: {e}", main.wave64),
@@ -89,4 +100,5 @@ fn translate_hot_programs() {
     }
     lower::TEST_HOST_WAVE.set(was);
     lower::TEST_RDNA.set(rdna_was);
+    super::shader::RAW_VIEWS_HERE.set(twins_was);
 }

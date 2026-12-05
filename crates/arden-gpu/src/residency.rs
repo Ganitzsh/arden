@@ -454,6 +454,25 @@ fn trim_line() -> u64 {
     *LINE.get_or_init(|| number_switch(std::env::var("ARDEN_RAM_TRIM_MB").ok().as_deref(), 0) * MIB)
 }
 
+/// Whether the trimmer may trim now: always, unless `ARDEN_AB` names
+/// `ARDEN_RAM_TRIM_MB` (builds with A/B), which then trims in its phases
+/// only, at the line its variable gives.
+///
+/// Why: in the memory census of 2026-12-04 (memcensus1, the drive, 32 GB PC,
+/// `ARDEN_RAM_TRIM_MB=2560` as the play settings have it) free memory stayed
+/// near the line, and the trimmer emptied the working set 37 times in ten
+/// minutes, every 8 to 16 s. Each took 5-12 GB out of it and gained 0.3-1.8
+/// GB of free memory, later at times none: the pages are mostly written ones,
+/// so they go to the page file and fault back. Whether that costs the frame
+/// more than it saves is to be measured in one run, not between two.
+fn trimming_now() -> bool {
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    if let Some(on) = crate::ab::pick("ARDEN_RAM_TRIM_MB") {
+        return on;
+    }
+    true
+}
+
 /// The least time between two trims (`ARDEN_RAM_TRIM_EVERY_S`, 8), in ms.
 fn trim_every_ms() -> u64 {
     static EVERY: OnceLock<u64> = OnceLock::new();
@@ -544,7 +563,7 @@ fn trimmer() {
     loop {
         let free = memory_status().map_or(u64::MAX, |s| s.ullAvailPhys);
         let now = crate::host::now_ms();
-        let due = trim_due(free, line, now, last, wait);
+        let due = trim_due(free, line, now, last, wait) && trimming_now();
         // The hard minimum can be released while the process is running.
         let minimum = due.then(hard_working_set_minimum).flatten();
         if let Some(minimum) = minimum {

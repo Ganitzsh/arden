@@ -2,6 +2,11 @@
 //! the original position. Only DIRECT writes the title's card buffers.
 //! Buffers promote from COMMON and decay after ExecuteCommandLists; the
 //! copy fence orders the handoff. Slots return only after the drawing fence.
+//!
+//! `ARDEN_AB=<seconds>,ARDEN_UPLOAD_QUEUE` turns it on and off in one run (on: every upload, as
+//! `1`), to measure it in the same scene. Sized 2026-12-05 from a drive's card meter: the lists
+//! that bring the card's copies up to date took 0.49 ms + 0.055 ms per MB sent (the bus, 18 GB/s)
+//! on the drawing queue, 16.7 MB a frame at the median and 27 at the 90th percentile.
 use super::*;
 use std::sync::atomic::AtomicU64;
 
@@ -24,13 +29,32 @@ fn threshold() -> Option<u64> {
     })
 }
 
+/// The gate now: [`threshold`], unless `ARDEN_AB` changes the switch (then every upload in its
+/// phases on, none in the others).
+fn current() -> Option<u64> {
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    if let Some(on) = crate::ab::pick("ARDEN_UPLOAD_QUEUE") {
+        return on.then_some(0);
+    }
+    threshold()
+}
+
+/// Whether `ARDEN_AB` changes the switch in this run.
+fn changing() -> bool {
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    if crate::ab::bit("ARDEN_UPLOAD_QUEUE").is_some() {
+        return true;
+    }
+    false
+}
+
 pub(super) fn on() -> bool {
-    threshold().is_some()
+    current().is_some()
 }
 
 /// Whether an upload of `total` bytes belongs on the copy queue at this gate.
 pub(super) fn wants(total: u64) -> bool {
-    gate(threshold(), total)
+    gate(current(), total)
 }
 
 fn gate(threshold: Option<u64>, total: u64) -> bool {
@@ -193,7 +217,8 @@ pub(super) fn fallback() {
 }
 
 pub(super) fn line(frames: f64) {
-    if let Some(threshold) = threshold() {
+    // (With `ARDEN_AB`, the line of a phase with it off says 0.)
+    if let Some(threshold) = current().or(changing().then_some(0)) {
         let [sent, bytes, fallback] = [0, 1, 2].map(|i| STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
         if threshold == 0 {
             tracing::info!(

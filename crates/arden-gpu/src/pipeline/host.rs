@@ -416,14 +416,49 @@ pub(crate) struct RootViewBinding {
     pub(crate) param: u32,
     /// The shader adds the byte offset of a raw SRV whose view starts early.
     pub(crate) biased: bool,
+    /// A title root constant buffer the shader reads as a raw root SRV
+    /// ([`raw_root_cbv`]): a root descriptor, bound at the bytes and by the
+    /// rules of a root constant buffer.
+    pub(crate) raw_cbv: bool,
 }
 
 impl RootViewBinding {
     fn new(slot: u8, param: u32, kind: D3D12_ROOT_PARAMETER_TYPE, words: &[UserData]) -> Self {
         let biased = kind == D3D12_ROOT_PARAMETER_TYPE_SRV
             && words.iter().any(|word| word.slot == slot && word.root == RootType::Other(USER_VIEW_BIAS));
-        Self { slot, param, biased }
+        Self { slot, param, biased, raw_cbv: false }
     }
+}
+
+/// Renderer port 5 (`ARDEN_PORT_CBV=1`, [`arden_shader::emit::constants_raw`])
+/// makes each title root constant buffer a root SRV read as raw bytes, which
+/// may begin on 4 bytes where a constant buffer view must begin on 256. As
+/// the title's root SRVs are ([`bounded_root_srvs`]), it was a one-view
+/// table: at a draw, a slot of the view heap found by its address, or a view
+/// made there for a new one (`State::root_srv_table`). The title's constants
+/// lie in a ring whose addresses move from draw to draw, so that was a view
+/// made at most draws, more of the list threads' time than the root constant
+/// buffer it replaced (read in the code, 2026-12-04; the lists' work,
+/// `LISTS-NEXT.md` step A). So it stays a root descriptor, bound at the bytes
+/// a root constant buffer would be bound at, by the same rules (no size: a
+/// root constant buffer has none either, and its copy is as long). With
+/// `ARDEN_PORT_CBV_TABLED=1`, a one-view table as before (made with the
+/// pipeline: no flip while the title runs).
+pub(crate) fn raw_root_cbv(slot: u8, used: &[arden_shader::UsedResource]) -> bool {
+    static TABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*TABLED.get_or_init(|| std::env::var_os("ARDEN_PORT_CBV_TABLED").is_some_and(|v| v == "1"))
+        && reads_root_cbv_raw(arden_shader::emit::constants_raw(), slot, used)
+}
+
+/// Whether, with renderer port 5 `on`, the program reads the root view at
+/// `slot` as a raw root constant buffer: the translator's own rule
+/// (`Lower::constants_raw`): a root descriptor it uses as a constant buffer,
+/// or one its used resources do not name.
+fn reads_root_cbv_raw(on: bool, slot: u8, used: &[arden_shader::UsedResource]) -> bool {
+    on && used
+        .iter()
+        .find(|u| u.root == RootType::Descriptor && u.slot == slot)
+        .is_none_or(|u| u.kind == arden_shader::ResourceType::Cbv)
 }
 
 /// One stage of a host pipeline and where its bindings go.
@@ -548,6 +583,7 @@ impl HostPipeline {
         let mut shared: Vec<(u8, D3D12_ROOT_PARAMETER_TYPE, u32)> = Vec::new();
         for &(shader, visibility) in &stages {
             let t = &shader.translated()?.host;
+            let used = &shader.translated()?.used;
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
@@ -608,9 +644,6 @@ impl HostPipeline {
                     if one {
                         shared.push((slot, kind, params.len() as u32));
                     }
-                    out.push(RootViewBinding::new(
-                        slot, params.len() as u32, kind, &t.user_data,
-                    ));
                     // Ours, not the title's, stay root descriptors: the
                     // table of strides, the directory of title memory by
                     // address and its fault notes.
@@ -633,7 +666,14 @@ impl HostPipeline {
                             // read at places known when translated.)
                             || slot == arden_shader::emit::SLOT_LIGHT_VIEWS
                     };
-                    if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
+                    // (A title root constant buffer read raw, renderer port 5:
+                    // a root descriptor too, [`raw_root_cbv`].)
+                    let raw_cbv = kind == D3D12_ROOT_PARAMETER_TYPE_SRV && !ours && raw_root_cbv(slot, used);
+                    out.push(RootViewBinding {
+                        raw_cbv,
+                        ..RootViewBinding::new(slot, params.len() as u32, kind, &t.user_data)
+                    });
+                    if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && !raw_cbv && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the
                         // reads (and a root UAV's writes), which a root
                         // descriptor leaves unbounded.
@@ -1474,6 +1514,37 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    #[test]
+    fn root_constant_buffers_read_raw_are_the_programs_root_descriptors_of_constants() {
+        use arden_shader::{ResourceType, UsedResource};
+        let used = |kind, root, slot| UsedResource {
+            kind,
+            root,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 2,
+            user_data: slot * 2,
+            slot,
+        };
+        let program = [
+            used(ResourceType::Cbv, RootType::Descriptor, 0),
+            used(ResourceType::Srv, RootType::Descriptor, 1),
+            used(ResourceType::Uav, RootType::Descriptor, 2),
+            // (A table's constant buffer at slot 3: not a root view.)
+            used(ResourceType::Cbv, RootType::Table, 3),
+        ];
+        // Port 5 off: none (the program reads root constant buffers as such).
+        assert!((0..5).all(|slot| !reads_root_cbv_raw(false, slot, &program)));
+        // On: the root constant buffer, and a root view the program's used
+        // resources do not name (the translator reads it as constants too).
+        assert!(reads_root_cbv_raw(true, 0, &program));
+        assert!(!reads_root_cbv_raw(true, 1, &program));
+        assert!(!reads_root_cbv_raw(true, 2, &program));
+        assert!(reads_root_cbv_raw(true, 3, &program));
+        assert!(reads_root_cbv_raw(true, 4, &program));
+    }
 
     #[test]
     fn root_view_bias_is_specific_to_the_srv_and_its_title_slot() {

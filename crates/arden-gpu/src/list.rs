@@ -1389,8 +1389,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                             pBufferBarriers: enhanced_bufs.as_ptr(),
                         },
                     }];
+                    let driver = crate::census::driver(crate::census::Call::Barrier, enhanced_bufs.len() as u64);
                     // SAFETY: open list; buffer resources are kept alive on `list` and in `enhanced_bufs`.
                     unsafe { list7.Barrier(&group) };
+                    drop(driver);
                     true
                 } else {
                     false
@@ -4323,8 +4325,10 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
                 },
             });
         }
+        let driver = crate::census::driver(crate::census::Call::Barrier, g.groups.iter().map(|g| u64::from(g.NumBarriers)).sum());
         // SAFETY: open list; all buffer resources are kept alive on `list` and in `buffers`.
         unsafe { list7.Barrier(&g.groups) };
+        drop(driver);
         emitted_enhanced = true;
     }
     if !emitted_enhanced && (!g.globals.is_empty() || !g.buffers.is_empty()) {
